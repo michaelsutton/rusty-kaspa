@@ -7,6 +7,7 @@ mod data_stack;
 pub mod error;
 pub mod hex;
 pub mod opcodes;
+mod qm31;
 pub mod result;
 pub mod script_builder;
 pub mod script_class;
