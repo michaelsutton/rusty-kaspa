@@ -333,40 +333,68 @@ impl<B: Base> Tower<B> {
     }
 
     fn apply(&self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-        // Find the level and the degree of each operand from its byte length. The result has the higher level.
-        let ((ta, da), (tb, db)) = (self.level(a.len())?, self.level(b.len())?);
-        let (t, n) = (ta.max(tb), da.max(db));
-        let (mut x, mut y) = (self.decode(a)?, self.decode(b)?);
-        if matches!(op, FieldOp::Mul) && t != 0 && ta.min(tb) == 0 {
-            // A base scalar multiplies each coefficient without polynomial reduction.
-            let (scalar, extension) = if ta == 0 { (&x[0], &mut y) } else { (&y[0], &mut x) };
-            for coefficient in extension.iter_mut() {
-                *coefficient = self.base.mul(coefficient, scalar);
-            }
-            return Ok(self.encode(extension));
-        }
-        // [HAC 2.210], [HAC 2.211] The higher level contains the lower level. An element of the lower level is a
-        // constant polynomial. Thus, set its other coefficients to 0. Stwo does the same for M31:
-        // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:404-408.
-        x.resize(n, self.base.zero());
-        y.resize(n, self.base.zero());
+        // Find each operand's level from its byte length. The result has the higher level.
+        let ((ta, _), (tb, _)) = (self.level(a.len())?, self.level(b.len())?);
+        let (x, y) = (self.decode(a)?, self.decode(b)?);
+        // [HAC 2.210], [HAC 2.211] The higher level contains the lower level as constant polynomials.
         let out = match op {
             // [HAC §2.6.3] Add each pair of coefficients in Z_p.
             // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:293-299.
-            FieldOp::Add => x.iter().zip(&y).map(|(a, b)| self.base.add(a, b)).collect(),
+            FieldOp::Add => {
+                let (mut higher, lower) = if ta < tb { (y, x) } else { (x, y) };
+                for (a, b) in higher.iter_mut().zip(&lower) {
+                    *a = self.base.add(a, b);
+                }
+                higher
+            }
             // Subtract each pair of coefficients in Z_p.
             // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:309-315.
-            FieldOp::Sub => x.iter().zip(&y).map(|(a, b)| self.base.sub(a, b)).collect(),
-            FieldOp::Mul => self.mul(t, &x, &y),
+            FieldOp::Sub if ta < tb => {
+                let mut y = y;
+                let (overlap, tail) = y.split_at_mut(x.len());
+                for (b, a) in overlap.iter_mut().zip(&x) {
+                    *b = self.base.sub(a, b);
+                }
+                let zero = self.base.zero();
+                for b in tail {
+                    *b = self.base.sub(&zero, b);
+                }
+                y
+            }
+            FieldOp::Sub => {
+                let mut x = x;
+                for (a, b) in x.iter_mut().zip(&y) {
+                    *a = self.base.sub(a, b);
+                }
+                x
+            }
+            FieldOp::Mul => {
+                let (t, lower, mut higher) = if ta <= tb { (ta, x, y) } else { (tb, y, x) };
+                if t == 0 {
+                    // A base scalar multiplies each coefficient in place without scratch space.
+                    let scalar = &lower[0];
+                    for coefficient in higher.iter_mut() {
+                        *coefficient = self.base.mul(coefficient, scalar);
+                    }
+                    higher
+                } else {
+                    self.mul(t, &lower, &higher)
+                }
+            }
         };
         Ok(self.encode(&out))
     }
 
-    fn mul(&self, t: usize, x: &[B::E], y: &[B::E]) -> Vec<B::E> {
-        let mut out = vec![self.base.zero(); x.len()];
-        // `mul_into` needs temporary memory. Level t uses 2 * x.len() base elements. Each lower level uses a maximum
-        // of half the quantity of the next higher level. Thus, the total is less than 4 * x.len().
-        self.mul_into(t, x, y, &mut out, &mut vec![self.base.zero(); 4 * x.len()]);
+    fn mul(&self, t: usize, lower: &[B::E], higher: &[B::E]) -> Vec<B::E> {
+        let mut out = vec![self.base.zero(); higher.len()];
+        let degree = lower.len();
+        // `mul_into` uses 2 * degree base elements at level t and at most half as many at each lower level.
+        let mut scratch = vec![self.base.zero(); 4 * degree];
+        // View the higher operand as coefficients at level t. Multiplying by a constant at that level
+        // multiplies each coefficient separately and does not need reduction above level t.
+        for (coefficient, product) in higher.chunks_exact(degree).zip(out.chunks_exact_mut(degree)) {
+            self.mul_into(t, lower, coefficient, product, &mut scratch);
+        }
         out
     }
 
@@ -549,6 +577,44 @@ mod tests {
             let expected = Err(TxScriptError::InvalidState(reason.to_string()));
             assert_eq!(f.apply(FieldOp::Mul, &scalar, &extension), expected);
             assert_eq!(f.apply(FieldOp::Mul, &extension, &scalar), expected);
+        }
+    }
+
+    #[test]
+    fn mixed_cm31_qm31_operations() {
+        let f = m31_tower();
+        let cm = enc(&[3, 2]);
+        let qm = enc(&[1, 2, 3, 4]);
+        for (op, cm_first, qm_first) in [
+            (FieldOp::Add, [4, 4, 3, 4], [4, 4, 3, 4]),
+            (FieldOp::Sub, [2, 0, P - 3, P - 4], [P - 2, 0, 3, 4]),
+            (FieldOp::Mul, [P - 1, 8, 1, 18], [P - 1, 8, 1, 18]),
+        ] {
+            assert_eq!(f.apply(op, &cm, &qm).unwrap(), enc(&cm_first));
+            assert_eq!(f.apply(op, &qm, &cm).unwrap(), enc(&qm_first));
+
+            let invalid_cm = enc(&[3, P]);
+            let invalid_qm = enc(&[1, 2, 3, P]);
+            let expected = Err(TxScriptError::InvalidState("field element is not canonical".to_string()));
+            assert_eq!(f.apply(op, &invalid_cm, &qm), expected);
+            assert_eq!(f.apply(op, &cm, &invalid_qm), expected);
+            assert_eq!(f.apply(op, &invalid_qm, &cm), expected);
+            assert_eq!(f.apply(op, &qm, &invalid_cm), expected);
+        }
+    }
+
+    #[test]
+    fn nonadjacent_tower_levels_match_padded_operands() {
+        let levels = [&[2, 14, 0][..], &[3, 1, 1, 0, 0, 0, 0], &[2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let f = Field::define(&[15], &levels).unwrap();
+        let lower = [7, 11];
+        let higher = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let mut padded = [0; 12];
+        padded[..lower.len()].copy_from_slice(&lower);
+
+        for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {
+            assert_eq!(f.apply(op, &lower, &higher).unwrap(), f.apply(op, &padded, &higher).unwrap());
+            assert_eq!(f.apply(op, &higher, &lower).unwrap(), f.apply(op, &higher, &padded).unwrap());
         }
     }
 
