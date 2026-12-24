@@ -549,7 +549,7 @@ mod tests {
     }
 
     /// This benchmark times the portable kernel against the dispatched one, so
-    /// running it with and without `--features clmul-simd` captures the diff.
+    /// running it with and without the feature (default on) captures the diff.
     #[test]
     #[ignore = "benchmark: cargo test --release -p kaspa-txscript --lib hardware_clmul_speed -- --ignored --nocapture"]
     fn hardware_clmul_speed() {
