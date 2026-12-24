@@ -109,23 +109,28 @@ Each proof trial has three warmups and 54 timed executions. Each field trial use
 
 This run covers proof and field performance for the supplied fixtures. It does not establish worst-case opcode pricing or measure the separate 22-transaction dispatch example.
 
-## Packed binary fields
+## Binary field backends
 
-The [binary field adapter](../../txscript/src/field/binary.rs) multiplies carryless over packed GF(2^k) limbs. Criterion measures `Field::apply` end to end, including operand decoding, canonicality checks and result encoding, over a rotating pool of 64 random canonical elements per width so the portable kernel's data-dependent branches stay unpredictable; fixed operands let the branch predictor learn the bit patterns and understate portable multiplication by about 4x. The `clmul-simd` feature, on by default, dispatches to PCLMULQDQ at runtime. `--no-default-features` selects the portable kernel.
+The [binary field adapter](../../txscript/src/field/binary.rs) multiplies carryless over packed GF(2^k) limbs. Criterion measures `Field::apply` end to end, including operand decoding, canonicality checks and result encoding, through both backends on the same mathematical fields: the arithmetic backend, forced for benchmarking through `Field::define_arithmetic` with one byte per coefficient, and the packed specialization. The setup asserts the backends agree on 64 operand pairs per width and operation before timing. Operands rotate through the pool so the portable kernel's data-dependent branches stay unpredictable; fixed operands let the branch predictor learn the bit patterns and understate portable multiplication by about 4x. The `clmul-simd` feature, on by default, dispatches to PCLMULQDQ at runtime. `--no-default-features` selects the portable kernel.
 
 ```sh
-cargo bench -p kaspa-txscript --bench field_binary --features internal-benches
-cargo bench -p kaspa-txscript --bench field_binary --no-default-features --features internal-benches
+cargo bench -p kaspa-txscript --bench fields --features internal-benches
+cargo bench -p kaspa-txscript --bench fields --no-default-features --features internal-benches
 ```
 
-Medians from one run on a 13th Gen Intel Core i9-13900HX; confidence intervals stayed within a few percent. Times are nanoseconds per call. The add and define columns agree between the kernel configurations to sub-nanosecond, the expected invariance.
+Medians from one run per kernel configuration on a 13th Gen Intel Core i9-13900HX; confidence intervals stayed within a few percent. Times are nanoseconds per call. The arithmetic columns agree between the two runs within one percent, the expected invariance.
 
-| k | add portable | add PCLMULQDQ | mul portable | mul PCLMULQDQ | mul speedup |
-| --: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 27.9 | 28.0 | 93.3 | 77.5 | 1.2x |
-| 64 | 20.6 | 20.6 | 120.3 | 70.0 | 1.7x |
-| 128 | 31.8 | 31.1 | 1110.5 | 94.4 | 11.8x |
-| 192 | 33.2 | 33.0 | 2947.9 | 104.7 | 28.2x |
-| 248 | 43.4 | 43.7 | 5247.2 | 145.0 | 36.2x |
+| k | op | arithmetic | packed portable | packed PCLMULQDQ | PCLMULQDQ vs arithmetic |
+| --: | --- | ---: | ---: | ---: | ---: |
+| 8 | add | 87 | 29 | 29 | 3.0x |
+| 8 | mul | 452 | 98 | 77 | 5.9x |
+| 64 | add | 623 | 22 | 21 | 30x |
+| 64 | mul | 16,497 | 122 | 68 | 242x |
+| 128 | add | 1,231 | 33 | 32 | 38x |
+| 128 | mul | 60,748 | 1,116 | 94 | 646x |
+| 192 | add | 1,844 | 34 | 34 | 54x |
+| 192 | mul | 132,260 | 2,971 | 104 | 1,271x |
+| 248 | add | 2,478 | 44 | 44 | 56x |
+| 248 | mul | 219,230 | 5,205 | 144 | 1,519x |
 
-Definition builds the reduction table in 82.6 ns to 1.71 us across the same widths, unchanged by the kernel choice. The reduction polynomial is x^k + x^4 + x^3 + x + 1 with byte-aligned k, so 248 is the widest width exercised; 249..=255 also work.
+Definition takes 141 ns to 1.20 us through the arithmetic backend and 83 ns to 1.71 us packed; at the widest field the packed reduction table costs more to build than parsing byte-per-coefficient levels, a one-time cost covered by the definition charge. The reduction polynomial is x^k + x^4 + x^3 + x + 1 with byte-aligned k, so 248 is the widest width exercised; 249..=255 also work. An earlier differential harness against the test-only BigUint backend measured about 8.6x slower than the arithmetic backend at degree 128.

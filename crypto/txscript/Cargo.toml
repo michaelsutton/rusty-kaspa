@@ -99,8 +99,8 @@ path = "benches/field_pricing.rs"
 harness = false
 
 [[bench]]
-name = "field_binary"
-path = "benches/field_binary.rs"
+name = "fields"
+path = "benches/fields.rs"
 harness = false
 required-features = ["internal-benches"]
 

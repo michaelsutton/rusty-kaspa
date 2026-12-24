@@ -98,6 +98,13 @@ impl Field {
         Ok(Self(Inner::Arithmetic(Arithmetic::define(p, levels)?)))
     }
 
+    /// Defines through the arithmetic backend even for p = 2, so benchmarks
+    /// can measure the generic path on binary fields.
+    #[cfg(feature = "internal-benches")]
+    pub fn define_arithmetic(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        Ok(Self(Inner::Arithmetic(Arithmetic::define(p, levels)?)))
+    }
+
     /// Returns the number of units required for the given operation and width.
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
         match &self.0 {
