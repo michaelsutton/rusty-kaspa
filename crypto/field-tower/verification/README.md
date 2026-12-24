@@ -23,7 +23,7 @@ The review files state the claims and name their proofs after `:=`. The loop inv
 
 ## How the optimized kernel works
 
-The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript supplies the [coefficient implementations](../../txscript/src/field/coefficients.rs). The same Rust source is compiled for normal use and extracted for verification.
+The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript supplies the [coefficient implementations](../../txscript/src/field/coefficients.rs) and the [packed binary field adapter](../../txscript/src/field/binary.rs). The same Rust source is compiled for normal use and extracted for verification.
 
 The Rust port adapts Ori Newman’s implementation. The opcode accepts minimally encoded little-endian moduli from 2 through $2^{4096}-1$, including even and composite values. Each base coefficient occupies the full byte width of the modulus, so it occupies one byte even for $p=2$. The pricing guide compares the charges based on the selected backend’s capacity in 64-bit limbs with measured execution times. [Rust port](../src/lib.rs), [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src), [pricing measurements](pricing.md), [70-query STWO benchmarks](benchmarks.md)
 

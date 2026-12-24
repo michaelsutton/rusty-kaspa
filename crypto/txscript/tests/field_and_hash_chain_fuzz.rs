@@ -26,10 +26,16 @@ fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
 struct Defined {
     p: BigUint,
     w: usize,
+    // Valid bits in one coefficient block; the packed binary format uses the
+    // base degree, the generic format fills the whole block.
+    bits: usize,
     degrees: Vec<usize>,
 }
 
 fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
+    if f.p == BigUint::from(2u8) {
+        return (0..d).flat_map(|_| packed_block(rng, f.w, f.bits)).collect();
+    }
     (0..d)
         .flat_map(|_| {
             let mut b = (BigUint::from_bytes_le(&bytes(rng, f.w + 8)) % &f.p).to_bytes_le();
@@ -39,7 +45,21 @@ fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
         .collect()
 }
 
+// One canonical coefficient block: random bytes with the bits above the valid
+// count cleared.
+fn packed_block(rng: &mut StdRng, w: usize, bits: usize) -> Vec<u8> {
+    let mut block = bytes(rng, w);
+    for (i, byte) in block.iter_mut().enumerate() {
+        let valid = bits.saturating_sub(8 * i).min(8);
+        *byte &= if valid == 8 { u8::MAX } else { (1 << valid) - 1 };
+    }
+    block
+}
+
 fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
+    if rng.gen_bool(0.1) {
+        return define_binary(rng, s);
+    }
     let two = BigUint::from(2u8);
     let p = match rng.gen_range(0..13) {
         0 => BigUint::from((1u64 << 31) - 1),
@@ -68,13 +88,14 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         modulus.push(0);
     }
     push(s, &modulus);
-    if padded || p < two || p.bits() > 4096 {
+    // The packed binary format covers p = 2; this generator builds generic levels.
+    if padded || p <= two || p.bits() > 4096 {
         push(s, &[]);
         s.push(OpFieldDefine);
         return None;
     }
     let w = modulus.len();
-    let mut f = Defined { p, w, degrees: vec![1] };
+    let mut f = Defined { p, w, bits: 8 * w, degrees: vec![1] };
     let mut levels = vec![];
     while rng.gen_bool(0.5) {
         let d = *f.degrees.last().unwrap();
@@ -91,6 +112,33 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         levels.truncate(cut);
         levels.push(rng.r#gen());
     }
+    push(s, &levels);
+    s.push(OpFieldDefine);
+    Some(f)
+}
+
+// A packed binary field: the first level stores one bit per coefficient and
+// later levels keep the generic format over packed coefficient blocks.
+fn define_binary(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
+    let k = [2usize, 3, 7, 8, 9, 63, 64, 65, 100, 127, 128, 129, 192, 255][rng.gen_range(0..14)];
+    let w = k.div_ceil(8);
+    let mut f = Defined { p: BigUint::from(2u8), w, bits: k, degrees: vec![1] };
+    let mut levels = vec![k as u8];
+    levels.extend(packed_block(rng, w, k));
+    while f.degrees.last().unwrap() * 2 * k <= 256 && rng.gen_bool(0.5) {
+        levels.push(2);
+        let blocks = *f.degrees.last().unwrap();
+        for _ in 0..2 * blocks {
+            levels.extend(packed_block(rng, w, k));
+        }
+        f.degrees.push(blocks * 2);
+    }
+    if rng.gen_bool(0.1) {
+        let cut = rng.gen_range(0..=levels.len());
+        levels.truncate(cut);
+        levels.push(rng.r#gen());
+    }
+    push(s, &[2]);
     push(s, &levels);
     s.push(OpFieldDefine);
     Some(f)
@@ -303,8 +351,8 @@ fn dense_field_multiplication_rounds_each_product_price_up() {
 #[test]
 fn field_definition_caps_total_degree() {
     let script = |degree| {
-        let mut levels = vec![2, 0, 0, degree];
-        levels.resize(4 + 2 * usize::from(degree), 0);
+        let mut levels = vec![2, 0, degree];
+        levels.resize(3 + usize::from(degree), 0);
         let mut script = vec![];
         push(&mut script, &[2]);
         push(&mut script, &levels);
@@ -330,4 +378,17 @@ fn random_field_and_hash_chain_scripts_never_panic_and_are_deterministic() {
         *outcomes.entry(kind).or_default() += 1;
     }
     println!("{iterations} scripts: {outcomes:?}");
+}
+
+#[test]
+fn the_generator_emits_packed_binary_fields() {
+    let mut rng = StdRng::seed_from_u64(4);
+    for _ in 0..10_000 {
+        let mut script = vec![];
+        if define(&mut rng, &mut script).is_some_and(|f| f.p == BigUint::from(2u8)) {
+            assert!(script.contains(&OpFieldDefine));
+            return;
+        }
+    }
+    panic!("no packed binary field generated");
 }

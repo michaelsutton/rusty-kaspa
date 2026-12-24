@@ -5,6 +5,9 @@ pub mod caches;
 pub mod covenants;
 mod data_stack;
 pub mod error;
+#[cfg(feature = "internal-benches")]
+pub mod field;
+#[cfg(not(feature = "internal-benches"))]
 mod field;
 pub mod hex;
 pub mod opcodes;

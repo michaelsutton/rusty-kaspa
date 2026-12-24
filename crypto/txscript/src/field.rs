@@ -9,6 +9,7 @@ pub use kaspa_field_tower::FieldOp;
 use kaspa_field_tower::{Base as ArithmeticBase, MAX_DEGREE, Tower as FieldTower, TowerError};
 use ruint::aliases::{U128, U256, U512, U1024, U2048, U4096};
 
+mod binary;
 mod coefficients;
 use coefficients::Residues;
 
@@ -46,12 +47,12 @@ macro_rules! sizes {
     ($($size:ident: $uint:ty),+) => {
         const BACKEND_BYTE_WIDTHS: &[usize] = &[$((<$uint>::BITS as usize) / 8),+];
 
-        enum Inner {
+        enum Arithmetic {
             $($size(Box<Tower<Residues<$uint>>>),)+
         }
 
-        impl Field {
-            pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        impl Arithmetic {
+            fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
                 const INVALID_MODULUS: &str = "expected a minimally encoded modulus between 2 and 2^4096 - 1";
                 if p.is_empty() || p.last() == Some(&0) || p == [1] {
                     return fail(INVALID_MODULUS);
@@ -59,31 +60,67 @@ macro_rules! sizes {
 
                 // Select the smallest backend representation that holds the modulus.
                 $(if p.len() <= (<$uint>::BITS as usize) / 8 {
-                    return Ok(Self(Inner::$size(Box::new(Tower::new(Residues::<$uint>::new(p), levels)?))));
+                    return Ok(Self::$size(Box::new(Tower::new(Residues::<$uint>::new(p), levels)?)));
                 })+
                 fail(INVALID_MODULUS)
             }
 
-
             /// Returns the number of units required for the given operation and width.
-            pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
-                match &self.0 {
-                    $(Inner::$size(t) => t.units(op, width),)+
+            fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
+                match self {
+                    $(Self::$size(t) => t.units(op, width),)+
                 }
             }
 
             /// Applies the given operation to the field elements `a` and `b`.
-            pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-                match &mut self.0 {
-                    $(Inner::$size(t) => t.apply(op, a, b),)+
+            fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
+                match self {
+                    $(Self::$size(t) => t.apply(op, a, b),)+
                 }
             }
-
         }
     };
 }
 
 sizes!(B64: u64, B128: U128, B256: U256, B512: U512, B1024: U1024, B2048: U2048, B4096: U4096);
+
+enum Inner {
+    Arithmetic(Arithmetic),
+    Binary(binary::Binary),
+}
+
+impl Field {
+    pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        // p = 2 with an extension selects the packed binary implementation.
+        if p == [2] && !levels.is_empty() {
+            return Ok(Self(Inner::Binary(binary::Binary::define(levels)?)));
+        }
+        Ok(Self(Inner::Arithmetic(Arithmetic::define(p, levels)?)))
+    }
+
+    /// Defines through the arithmetic backend even for p = 2, so benchmarks
+    /// can measure the generic path on binary fields.
+    #[cfg(feature = "internal-benches")]
+    pub fn define_arithmetic(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        Ok(Self(Inner::Arithmetic(Arithmetic::define(p, levels)?)))
+    }
+
+    /// Returns the number of units required for the given operation and width.
+    pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
+        match &self.0 {
+            Inner::Arithmetic(t) => t.units(op, width),
+            Inner::Binary(t) => t.units(op, width),
+        }
+    }
+
+    /// Applies the given operation to the field elements `a` and `b`.
+    pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
+        match &mut self.0 {
+            Inner::Arithmetic(t) => t.apply(op, a, b),
+            Inner::Binary(t) => t.apply(op, a, b),
+        }
+    }
+}
 
 fn pricing_limbs(width: usize) -> u64 {
     if width == 0 {
@@ -299,7 +336,7 @@ mod tests {
     fn random_towers_obey_ring_laws() {
         let two = BigUint::from(2u8);
         let moduli: Vec<BigUint> =
-            [2u64, 3, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
+            [3u64, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
                 .into_iter()
                 .map(BigUint::from)
                 .chain([
@@ -425,7 +462,7 @@ mod tests {
         let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
         let mut rng = StdRng::seed_from_u64(13);
         let mut moduli: Vec<BigUint> =
-            [2, 3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
+            [3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
         moduli.extend([two.pow(255) - 19u8, BigUint::parse_bytes(BLS12_381_P, 16).unwrap()]);
         // Exercise both sides of each 64-bit limb boundary, including the first even modulus above it.
         for bits in (64..4096).step_by(64) {
@@ -640,6 +677,198 @@ mod tests {
             let expected = [add(mul(a[0], b[0]), G - mul(2, high)), add(add(mul(a[0], b[1]), mul(a[1], b[0])), high)];
             assert_eq!(f.apply(FieldOp::Mul, &enc(a), &enc(b)).unwrap(), enc(expected));
         }
+    }
+
+    // The GHASH field descriptor: degree 128 with reduction x^7 + x^2 + x + 1.
+    const GHASH_LEVELS: [u8; 17] = [128, 0x87, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    // Binary field elements pack one bit per coefficient. The helpers convert
+    // between packed operands and the one-byte-per-coefficient generic format.
+    fn pack_bits(bits: &[u8]) -> Vec<u8> {
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            packed[i / 8] |= bit << (i % 8);
+        }
+        packed
+    }
+
+    fn unpack_bits(packed: &[u8]) -> Vec<u8> {
+        (0..packed.len() * 8).map(|i| (packed[i / 8] >> (i % 8)) & 1).collect()
+    }
+
+    fn random_bits(rng: &mut StdRng, n: usize) -> Vec<u8> {
+        (0..n).map(|_| rng.r#gen::<u8>() & 1).collect()
+    }
+
+    fn random_packed(rng: &mut StdRng, blocks: usize, k: usize) -> Vec<u8> {
+        (0..blocks).map(|_| pack_bits(&random_bits(rng, k))).collect::<Vec<_>>().concat()
+    }
+
+    fn to_generic(packed: &[u8], width: usize, k: usize) -> Vec<u8> {
+        packed.chunks(width).flat_map(|c| unpack_bits(c).into_iter().take(k)).collect()
+    }
+
+    fn to_packed(generic: &[u8], k: usize) -> Vec<u8> {
+        generic.chunks(k).map(pack_bits).collect::<Vec<_>>().concat()
+    }
+
+    // Rewrites a packed binary descriptor in the generic byte-per-coefficient format.
+    fn generic_levels(levels: &[u8]) -> Vec<u8> {
+        let k = levels[0] as usize;
+        let width = k.div_ceil(8);
+        let mut out = vec![levels[0]];
+        out.extend(unpack_bits(&levels[1..1 + width]).into_iter().take(k));
+        let mut desc = &levels[1 + width..];
+        let mut block = width;
+        while let [k2, rest @ ..] = desc {
+            let len = (*k2 as usize) * block;
+            out.push(*k2);
+            for coefficient in rest[..len].chunks(block) {
+                out.extend(to_generic(coefficient, block, k));
+            }
+            block *= *k2 as usize;
+            desc = &rest[len..];
+        }
+        out
+    }
+
+    #[test]
+    fn bare_f2_operations() {
+        let mut f = Field::define(&[2], &[]).unwrap();
+        assert_eq!(f.apply(FieldOp::Add, &[1], &[1]).unwrap(), vec![0]);
+        assert_eq!(f.apply(FieldOp::Sub, &[0], &[1]).unwrap(), vec![1]);
+        assert_eq!(f.apply(FieldOp::Mul, &[1], &[1]).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn binary_kats() {
+        let mut field = Field::define(&[2], &GHASH_LEVELS).unwrap();
+        let bytes = |lo: u64, hi: u64| -> Vec<u8> { lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()).collect() };
+        let (x, x63, x64, x127) = (bytes(2, 0), bytes(1 << 63, 0), bytes(0, 1), bytes(0, 1 << 63));
+        assert_eq!(field.apply(FieldOp::Mul, &x, &x127).unwrap(), bytes(0x87, 0));
+        assert_eq!(field.apply(FieldOp::Mul, &x64, &x64).unwrap(), bytes(0x87, 0));
+        assert_eq!(field.apply(FieldOp::Mul, &x, &x63).unwrap(), x64);
+        assert_eq!(field.apply(FieldOp::Mul, &x, &x).unwrap(), bytes(4, 0));
+        assert_eq!(field.apply(FieldOp::Add, &x, &x).unwrap(), vec![0u8; 16]);
+        assert_eq!(field.apply(FieldOp::Add, &x, &x127).unwrap(), bytes(2, 1 << 63));
+        assert_eq!(field.apply(FieldOp::Sub, &x127, &x127).unwrap(), vec![0u8; 16]);
+        // The multiplication example of the AES field.
+        let mut aes = Field::define(&[2], &[8, 0x1b]).unwrap();
+        assert_eq!(aes.apply(FieldOp::Mul, &[0x57], &[0x83]).unwrap(), vec![0xc1]);
+        assert_eq!(aes.apply(FieldOp::Add, &[0x57], &[0x83]).unwrap(), vec![0x57 ^ 0x83]);
+    }
+
+    #[test]
+    fn binary_fields_match_the_generic_reference() {
+        let two = BigUint::from(2u8);
+        let mut rng = StdRng::seed_from_u64(99);
+        for k in [2usize, 8, 9, 63, 64, 100, 128, 255] {
+            let width = k.div_ceil(8);
+            let quadratic = matches!(k, 8 | 128);
+            let mut levels = vec![k as u8];
+            levels.extend(pack_bits(&random_bits(&mut rng, k)));
+            if quadratic {
+                levels.push(2);
+                levels.extend(random_packed(&mut rng, 2, k));
+            }
+            let mut field = Field::define(&[2], &levels).unwrap();
+            let mut reference = Tower::new(BigBase(two.clone()), &generic_levels(&levels)).unwrap();
+            let blocks = usize::from(quadratic) + 1;
+            for width_blocks in [1, blocks] {
+                let element = |rng: &mut StdRng| random_packed(rng, width_blocks, k);
+                for _ in 0..8 {
+                    let (a, b) = (element(&mut rng), element(&mut rng));
+                    let (ga, gb) = (to_generic(&a, width, k), to_generic(&b, width, k));
+                    for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {
+                        let expected = to_packed(&reference.apply(op, &ga, &gb).unwrap(), k);
+                        assert_eq!(field.apply(op, &a, &b).unwrap(), expected, "k {k}, width {width} x {width_blocks}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_towers_obey_ring_laws() {
+        let mut rng = StdRng::seed_from_u64(101);
+        for k in [2usize, 8, 9, 63, 64, 100, 128, 255] {
+            let width = k.div_ceil(8);
+            let extra = rng.gen_range(0..=2);
+            let mut levels = vec![k as u8];
+            levels.extend(pack_bits(&random_bits(&mut rng, k)));
+            let mut blocks = 1usize;
+            for _ in 0..extra {
+                levels.push(2);
+                levels.extend(random_packed(&mut rng, 2 * blocks, k));
+                blocks *= 2;
+            }
+            let mut f = Field::define(&[2], &levels).unwrap();
+            let mut op = |op: FieldOp, a: &[u8], b: &[u8]| f.apply(op, a, b).unwrap();
+            for width_blocks in [1, blocks] {
+                let element = |rng: &mut StdRng| random_packed(rng, width_blocks, k);
+                let (a, b, c) = (element(&mut rng), element(&mut rng), element(&mut rng));
+                let mut one = vec![0u8; width_blocks * width];
+                one[0] = 1;
+                let (add, sub, mul) = (FieldOp::Add, FieldOp::Sub, FieldOp::Mul);
+                assert_eq!(op(add, &a, &b), op(add, &b, &a), "k {k}");
+                assert_eq!(op(mul, &a, &b), op(mul, &b, &a), "k {k}");
+                let (ab, bc) = (op(add, &a, &b), op(add, &b, &c));
+                let (a_times_b, b_times_c) = (op(mul, &a, &b), op(mul, &b, &c));
+                assert_eq!(op(add, &ab, &c), op(add, &a, &bc), "k {k}");
+                assert_eq!(op(mul, &a_times_b, &c), op(mul, &a, &b_times_c), "k {k}");
+                let a_times_c = op(mul, &a, &c);
+                assert_eq!(op(mul, &a, &bc), op(add, &a_times_b, &a_times_c), "k {k}");
+                let a_minus_b = op(sub, &a, &b);
+                assert_eq!(op(add, &a_minus_b, &b), a, "k {k}");
+                assert_eq!(op(mul, &a, &one), a, "k {k}");
+                for scalar in [0u8, 1] {
+                    let mut padded = vec![0u8; width_blocks * width];
+                    padded[0] = scalar;
+                    assert_eq!(op(mul, &[scalar], &a), op(mul, &padded, &a), "k {k}, scalar {scalar}");
+                    assert_eq!(op(sub, &a, &[scalar]), op(sub, &a, &padded), "k {k}, scalar {scalar}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_operand_validation() {
+        let mut ghash = Field::define(&[2], &GHASH_LEVELS).unwrap();
+        let element = [0u8; 16];
+        let expected = Err(TxScriptError::InvalidState("field element is not canonical".to_string()));
+        assert_eq!(ghash.apply(FieldOp::Add, &[2], &element), expected);
+        assert_eq!(ghash.apply(FieldOp::Mul, &element, &[2]), expected);
+        let width_error = Err(TxScriptError::InvalidState("operand width does not match the defined field".to_string()));
+        assert_eq!(ghash.apply(FieldOp::Mul, &[1, 2, 3], &element), width_error);
+        // Bit 100 is outside a degree-100 field, whose elements take 13 bytes.
+        let mut f100 = Field::define(&[2], &[&[100u8][..], &pack_bits(&[0u8; 100][..])].concat()).unwrap();
+        let mut operand = vec![0u8; 13];
+        operand[12] = 0x10;
+        assert_eq!(f100.apply(FieldOp::Add, &operand, &[0; 13]), expected);
+    }
+
+    #[test]
+    fn binary_field_prices_follow_the_packed_width() {
+        let field = Field::define(&[2], &GHASH_LEVELS).unwrap();
+        // Two pricing limbs: the product charge takes the quarter rounding.
+        assert_eq!(field.units(FieldOp::Add, 16).unwrap(), 1847);
+        assert_eq!(field.units(FieldOp::Sub, 16).unwrap(), 1847);
+        assert_eq!(field.units(FieldOp::Mul, 16).unwrap(), 2237);
+        assert_eq!(field.units(FieldOp::Add, 1).unwrap(), 1847);
+        assert_eq!(Field::define_units(&[2], GHASH_LEVELS.len()), 14925);
+        // One pricing limb.
+        let aes = Field::define(&[2], &[8, 0x1b]).unwrap();
+        assert_eq!(aes.units(FieldOp::Add, 1).unwrap(), 1612);
+        assert_eq!(aes.units(FieldOp::Mul, 1).unwrap(), 1827);
+        assert_eq!(Field::define_units(&[2], 2), 7050);
+        // A quadratic level with two nonzero coefficients schedules six products.
+        let coefficient = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut levels = GHASH_LEVELS.to_vec();
+        levels.push(2);
+        levels.extend(coefficient);
+        levels.extend(coefficient);
+        let field = Field::define(&[2], &levels).unwrap();
+        assert_eq!(field.units(FieldOp::Mul, 32).unwrap(), 4546);
     }
 }
 
