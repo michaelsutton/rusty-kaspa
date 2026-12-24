@@ -547,37 +547,4 @@ mod tests {
             assert_eq!(clmul64(a, b), clmul64_portable(a, b));
         }
     }
-
-    /// This benchmark times the portable kernel against the dispatched one, so
-    /// running it with and without the feature (default on) captures the diff.
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p kaspa-txscript --lib hardware_clmul_speed -- --ignored --nocapture"]
-    fn hardware_clmul_speed() {
-        let mut rng = StdRng::seed_from_u64(11);
-        let pairs: Vec<_> = (0..1024).map(|_| (rng.r#gen::<u64>(), rng.r#gen::<u64>())).collect();
-        // Checksums keep the kernel from being elided.
-        fn force(kernel: fn(u64, u64) -> (u64, u64), pairs: &[(u64, u64)]) -> u64 {
-            pairs
-                .iter()
-                .map(|(a, b)| {
-                    let (lo, hi) = kernel(*a, *b);
-                    lo.wrapping_add(hi)
-                })
-                .fold(0u64, u64::wrapping_add)
-        }
-        let time = |batch: &mut dyn FnMut() -> u64| {
-            let (start, mut batches) = (std::time::Instant::now(), 0u32);
-            while start.elapsed().as_millis() < 300 {
-                for _ in 0..4 {
-                    std::hint::black_box(batch());
-                }
-                batches += 1;
-            }
-            start.elapsed().as_nanos() as f64 / (batches as f64 * 4.0 * pairs.len() as f64)
-        };
-        let portable = time(&mut || force(clmul64_portable, &pairs));
-        let active = time(&mut || force(clmul64, &pairs));
-        let ratio = portable / active;
-        println!("clmul kernel  portable {portable:6.2} ns | active {active:5.2} ns ({ratio:5.1}x)");
-    }
 }

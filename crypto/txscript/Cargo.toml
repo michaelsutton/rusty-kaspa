@@ -17,6 +17,8 @@ name = "kip-10"
 # falls back to the portable kernel on CPUs without the instruction.
 default = ["clmul-simd"]
 clmul-simd = []
+# Exposes the field module for the criterion bench targets only.
+internal-benches = []
 wasm32-core = ["dep:js-sys", "dep:kaspa-wasm-core"]
 wasm32-sdk = ["wasm32-core", "kaspa-consensus-core/wasm32-sdk"]
 
@@ -95,6 +97,12 @@ harness = false
 name = "field_pricing"
 path = "benches/field_pricing.rs"
 harness = false
+
+[[bench]]
+name = "field_binary"
+path = "benches/field_binary.rs"
+harness = false
+required-features = ["internal-benches"]
 
 [[bench]]
 name = "pricing"

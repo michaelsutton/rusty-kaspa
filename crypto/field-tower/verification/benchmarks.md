@@ -108,3 +108,24 @@ taskset -c 5 "$LIB" field::benchmarks::stark_field_operations --exact --ignored 
 Each proof trial has three warmups and 54 timed executions. Each field trial uses batches of 256 calls, a warmup and five samples of at least 100 ms. The tables report the median of the trial medians. Percentages use the precision printed by the harness. For previous Rust (A), FLINT (B), Ori (C) and the port (D), proof orders were ABCD, DCBA, BADC, CDAB, BCAD, DACB. Field orders were ABCD, BCDA, CDAB.
 
 This run covers proof and field performance for the supplied fixtures. It does not establish worst-case opcode pricing or measure the separate 22-transaction dispatch example.
+
+## Packed binary fields
+
+The [binary field adapter](../../txscript/src/field/binary.rs) multiplies carryless over packed GF(2^k) limbs. Criterion measures `Field::apply` end to end, including operand decoding, canonicality checks and result encoding, over a rotating pool of 64 random canonical elements per width so the portable kernel's data-dependent branches stay unpredictable; fixed operands let the branch predictor learn the bit patterns and understate portable multiplication by about 4x. The `clmul-simd` feature, on by default, dispatches to PCLMULQDQ at runtime. `--no-default-features` selects the portable kernel.
+
+```sh
+cargo bench -p kaspa-txscript --bench field_binary --features internal-benches
+cargo bench -p kaspa-txscript --bench field_binary --no-default-features --features internal-benches
+```
+
+Medians from one run on a 13th Gen Intel Core i9-13900HX; confidence intervals stayed within a few percent. Times are nanoseconds per call. The add and define columns agree between the kernel configurations to sub-nanosecond, the expected invariance.
+
+| k | add portable | add PCLMULQDQ | mul portable | mul PCLMULQDQ | mul speedup |
+| --: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 27.9 | 28.0 | 93.3 | 77.5 | 1.2x |
+| 64 | 20.6 | 20.6 | 120.3 | 70.0 | 1.7x |
+| 128 | 31.8 | 31.1 | 1110.5 | 94.4 | 11.8x |
+| 192 | 33.2 | 33.0 | 2947.9 | 104.7 | 28.2x |
+| 248 | 43.4 | 43.7 | 5247.2 | 145.0 | 36.2x |
+
+Definition builds the reduction table in 82.6 ns to 1.71 us across the same widths, unchanged by the kernel choice. The reduction polynomial is x^k + x^4 + x^3 + x + 1 with byte-aligned k, so 248 is the widest width exercised; 249..=255 also work.

@@ -863,55 +863,6 @@ mod tests {
         let field = Field::define(&[2], &levels).unwrap();
         assert_eq!(field.units(FieldOp::Mul, 32).unwrap(), 4546);
     }
-
-    // Applies `apply` to every pair once, returning a byte checksum that keeps
-    // the optimizer from eliding the arithmetic.
-    fn force_arithmetic<F: FnMut(&[u8], &[u8]) -> Vec<u8>>(pairs: &[(Vec<u8>, Vec<u8>)], mut apply: F) -> usize {
-        pairs.iter().map(|(a, b)| apply(a, b).iter().fold(0usize, |sum, byte| sum.wrapping_add(*byte as usize))).sum()
-    }
-
-    /// This benchmark sweeps packed binary fields over limb counts, timing add,
-    /// mul, and define against the one-byte-per-coefficient generic path.
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p kaspa-txscript --lib binary_backend_speed -- --ignored --nocapture"]
-    fn binary_backend_speed() {
-        let time = |batch: &mut dyn FnMut() -> usize| {
-            let (start, mut batches) = (std::time::Instant::now(), 0u32);
-            while start.elapsed().as_millis() < 300 {
-                for _ in 0..4 {
-                    std::hint::black_box(batch());
-                }
-                batches += 1;
-            }
-            start.elapsed().as_nanos() as f64 / (batches as f64 * 4.0)
-        };
-        let mut rng = StdRng::seed_from_u64(1);
-        // 248 is the widest byte-aligned degree below the u8 level limit; 249..=255 also work.
-        for k in [8usize, 64, 128, 192, 248] {
-            let mut reduction = vec![0u8; k / 8];
-            *reduction.last_mut().unwrap() = 0x1b;
-            let levels = [&[k as u8][..], &reduction].concat();
-            let generic_descriptor = generic_levels(&levels);
-            let mut packed = Field::define(&[2], &levels).unwrap();
-            let mut generic = Tower::new(BigBase(BigUint::from(2u8)), &generic_descriptor).unwrap();
-            let packed_pairs: Vec<_> = (0..64).map(|_| (random_packed(&mut rng, 1, k), random_packed(&mut rng, 1, k))).collect();
-            let generic_pairs: Vec<_> = packed_pairs.iter().map(|(a, b)| (unpack_bits(a), unpack_bits(b))).collect();
-            for (name, op) in [("add", FieldOp::Add), ("mul", FieldOp::Mul)] {
-                for ((a, b), (ga, gb)) in packed_pairs.iter().zip(&generic_pairs) {
-                    let expected = to_packed(&generic.apply(op, ga, gb).unwrap(), k);
-                    assert_eq!(packed.apply(op, a, b).unwrap(), expected, "k {k} {name}");
-                }
-                let g = time(&mut || force_arithmetic(&generic_pairs, |a, b| generic.apply(op, a, b).unwrap()))
-                    / packed_pairs.len() as f64;
-                let p =
-                    time(&mut || force_arithmetic(&packed_pairs, |a, b| packed.apply(op, a, b).unwrap())) / packed_pairs.len() as f64;
-                let ratio = g / p;
-                println!("{name:3} k {k:3}  generic {g:8.0} ns | packed {p:7.0} ns ({ratio:5.1}x)");
-            }
-            let d = time(&mut || Field::define(&[2], &levels).unwrap().units(FieldOp::Add, k.div_ceil(8)).unwrap() as usize);
-            println!("define k {k:3}  packed {d:8.0} ns");
-        }
-    }
 }
 
 #[cfg(test)]
