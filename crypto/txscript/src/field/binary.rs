@@ -22,7 +22,7 @@ pub(super) struct Gf2<const N: usize> {
 
 /// 64x64 carryless product into 128 bits. Ported from
 /// succinctlabs/flock@d5050a6baa crates/flock-field/src/gf2_128/portable.rs.
-fn clmul64(a: u64, b: u64) -> (u64, u64) {
+fn clmul64_portable(a: u64, b: u64) -> (u64, u64) {
     let mut lo = 0u64;
     let mut hi = 0u64;
     let mut i = 0;
@@ -36,6 +36,57 @@ fn clmul64(a: u64, b: u64) -> (u64, u64) {
         i += 1;
     }
     (lo, hi)
+}
+
+/// 64x64 carryless product into 128 bits, using PCLMULQDQ when the CPU
+/// provides it. Gated on the `clmul-simd` feature.
+#[cfg(all(feature = "clmul-simd", target_arch = "x86_64"))]
+fn clmul64(a: u64, b: u64) -> (u64, u64) {
+    use std::arch::x86_64::{_mm_clmulepi64_si128, _mm_cvtsi128_si64, _mm_set_epi64x, _mm_unpackhi_epi64};
+    use std::sync::OnceLock;
+    static PCLMULQDQ: OnceLock<bool> = OnceLock::new();
+    if !*PCLMULQDQ.get_or_init(|| std::arch::is_x86_feature_detected!("pclmulqdq")) {
+        return clmul64_portable(a, b);
+    }
+    // Safety: PCLMULQDQ support was detected once above; the SSE2 lane moves
+    // used to place the operands and extract the halves predate it.
+    let product = unsafe {
+        let lhs = _mm_set_epi64x(0, a as i64);
+        let rhs = _mm_set_epi64x(0, b as i64);
+        _mm_clmulepi64_si128(lhs, rhs, 0)
+    };
+    // Safety: SSE2 lane moves, implied by any PCLMULQDQ-capable CPU.
+    let hi = unsafe { _mm_cvtsi128_si64(_mm_unpackhi_epi64(product, product)) } as u64;
+    (unsafe { _mm_cvtsi128_si64(product) } as u64, hi)
+}
+
+/// 64x64 carryless product into 128 bits, using PMULL from the AES extension
+/// when the CPU provides it. Gated on the `clmul-simd` feature.
+#[cfg(all(feature = "clmul-simd", target_arch = "aarch64"))]
+fn clmul64(a: u64, b: u64) -> (u64, u64) {
+    use std::sync::OnceLock;
+    static PMULL: OnceLock<bool> = OnceLock::new();
+    if !*PMULL.get_or_init(|| std::arch::is_aarch64_feature_detected!("aes")) {
+        return clmul64_portable(a, b);
+    }
+    // Safety: the AES extension, whose availability was detected once above,
+    // provides the PMULL instruction the helper below targets.
+    let product = unsafe { pmull(a, b) };
+    (product as u64, (product >> 64) as u64)
+}
+
+// Safety: requires PMULL, part of the AES extension.
+#[cfg(all(feature = "clmul-simd", target_arch = "aarch64"))]
+#[target_feature(enable = "aes")]
+unsafe fn pmull(a: u64, b: u64) -> u128 {
+    std::arch::aarch64::vmull_p64(a, b)
+}
+
+// Without the feature, or on other architectures, the portable kernel stands.
+#[cfg(not(all(feature = "clmul-simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+fn clmul64(a: u64, b: u64) -> (u64, u64) {
+    clmul64_portable(a, b)
 }
 
 // The bytes of an element span exactly ceil(k / 8) bytes, so only the final
@@ -481,5 +532,52 @@ mod tests {
     fn units_normalize_scalar_width() {
         let field = ghash();
         assert_eq!(field.units(FieldOp::Add, 1).unwrap(), field.units(FieldOp::Add, 16).unwrap());
+    }
+
+    #[test]
+    fn hardware_clmul_matches_portable() {
+        // With `clmul-simd` on, clmul64 dispatches to PCLMULQDQ/PMULL when the
+        // CPU provides the instruction; both kernels must agree either way.
+        for (a, b) in [(0, u64::MAX), (u64::MAX, u64::MAX), (0b11, 0b11), (0x57, 0x83)] {
+            assert_eq!(clmul64(a, b), clmul64_portable(a, b));
+        }
+        let mut rng = StdRng::seed_from_u64(9);
+        for _ in 0..1000 {
+            let (a, b) = (rng.r#gen::<u64>(), rng.r#gen::<u64>());
+            assert_eq!(clmul64(a, b), clmul64_portable(a, b));
+        }
+    }
+
+    /// This benchmark times the portable kernel against the dispatched one, so
+    /// running it with and without `--features clmul-simd` captures the diff.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p kaspa-txscript --lib hardware_clmul_speed -- --ignored --nocapture"]
+    fn hardware_clmul_speed() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let pairs: Vec<_> = (0..1024).map(|_| (rng.r#gen::<u64>(), rng.r#gen::<u64>())).collect();
+        // Checksums keep the kernel from being elided.
+        fn force(kernel: fn(u64, u64) -> (u64, u64), pairs: &[(u64, u64)]) -> u64 {
+            pairs
+                .iter()
+                .map(|(a, b)| {
+                    let (lo, hi) = kernel(*a, *b);
+                    lo.wrapping_add(hi)
+                })
+                .fold(0u64, u64::wrapping_add)
+        }
+        let time = |batch: &mut dyn FnMut() -> u64| {
+            let (start, mut batches) = (std::time::Instant::now(), 0u32);
+            while start.elapsed().as_millis() < 300 {
+                for _ in 0..4 {
+                    std::hint::black_box(batch());
+                }
+                batches += 1;
+            }
+            start.elapsed().as_nanos() as f64 / (batches as f64 * 4.0 * pairs.len() as f64)
+        };
+        let portable = time(&mut || force(clmul64_portable, &pairs));
+        let active = time(&mut || force(clmul64, &pairs));
+        let ratio = portable / active;
+        println!("clmul kernel  portable {portable:6.2} ns | active {active:5.2} ns ({ratio:5.1}x)");
     }
 }
