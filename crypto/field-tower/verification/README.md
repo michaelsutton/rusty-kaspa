@@ -12,7 +12,7 @@ The [field opcodes](../../txscript/src/field.rs) use a [Rust arithmetic kernel](
 | [Aeneas multiplication](aeneas/README.md) | Lean proves the checked reduction index, the base case and the [level-one quadratic shortcut](aeneas/README.md#quadratic-shortcut) for arbitrary coefficients, assuming correct base operations. These proofs allow an arbitrary initial accumulator. The general recursive proof is open. |
 | [Original and accumulating kernels](compare.rs) | All 24,163,783 tested products matched. Both versions use the same test backend. |
 
-The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides the [native and `ruint` coefficient implementations](../../txscript/src/field/coefficients.rs), encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
+The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides the [native and `ruint` coefficient implementations](../../txscript/src/field/coefficients.rs), the [packed binary field adapter](../../txscript/src/field/binary.rs), encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
 
 ## How the optimized kernel works
 

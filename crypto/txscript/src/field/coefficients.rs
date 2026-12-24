@@ -9,7 +9,7 @@ pub(super) struct Residues<E> {
     width: usize,
 }
 
-fn word(bytes: &[u8]) -> u64 {
+pub(super) fn word(bytes: &[u8]) -> u64 {
     match bytes.len() {
         4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
         8 => u64::from_le_bytes(bytes.try_into().unwrap()),
