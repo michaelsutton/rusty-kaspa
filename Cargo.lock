@@ -6267,6 +6267,7 @@ name = "rothschild"
 version = "2.3.0"
 dependencies = [
  "async-channel",
+ "blake3",
  "clap",
  "criterion",
  "faster-hex 0.9.0",
@@ -6285,6 +6286,7 @@ dependencies = [
  "rand_distr 0.4.3",
  "rayon",
  "secp256k1",
+ "slh-dsa",
  "tokio",
 ]
 

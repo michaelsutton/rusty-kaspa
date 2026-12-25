@@ -1,5 +1,6 @@
 [package]
 name = "rothschild"
+build = "../crypto/txscript/build.rs"
 description = "Kaspa Transaction Generator"
 rust-version.workspace = true
 version.workspace = true
@@ -20,6 +21,7 @@ kaspa-txscript.workspace = true
 kaspa-utils.workspace = true
 
 async-channel.workspace = true
+blake3.workspace = true
 clap.workspace = true
 faster-hex.workspace = true
 itertools.workspace = true
@@ -29,7 +31,11 @@ rand.workspace = true
 rand_distr.workspace = true
 rayon.workspace = true
 secp256k1 = { workspace = true, features = ["std", "global-context", "rand-std", "serde"] }
+slh-dsa.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[build-dependencies]
+blake3.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

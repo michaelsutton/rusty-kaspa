@@ -32,6 +32,7 @@ use secp256k1::{
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
 mod gas;
+mod pq;
 
 const DEFAULT_SEND_AMOUNT: u64 = 10 * SOMPI_PER_KASPA;
 const MILLIS_PER_TICK: u64 = 10;
@@ -54,6 +55,7 @@ struct Stats {
 pub struct Args {
     pub private_key: Option<String>,
     pub tps: u64,
+    pub pq_rounds: Option<u32>,
     pub rpc_server: String,
     pub threads: u8,
     pub unleashed: bool,
@@ -77,6 +79,7 @@ impl Args {
 
         Args {
             private_key: m.get_one::<String>("private-key").cloned(),
+            pq_rounds: m.get_one::<u32>("pq-rounds").copied(),
             tps: m.get_one::<u64>("tps").cloned().unwrap(),
             network: network_type,
             rpc_server: m.get_one::<String>("rpcserver").cloned().unwrap_or(default_rpc_server),
@@ -98,6 +101,12 @@ pub fn cli() -> Command {
     Command::new("rothschild")
         .about(format!("{} (rothschild) v{}", env!("CARGO_PKG_DESCRIPTION"), version()))
         .version(env!("CARGO_PKG_VERSION"))
+        .arg(
+            Arg::new("pq-rounds")
+                .long("pq-rounds")
+                .value_parser(clap::value_parser!(u32).range(1..))
+                .help("Devnet only. Spend WOTS+C and SLH-DSA P2SH outputs with field and hash checks. Requires --utxoindex and PQ activation. Interrupting a batch loses the in-flight devnet funds."),
+        )
         .arg(Arg::new("private-key").long("private-key").short('k').value_name("private-key").help("Private key in hex format"))
         .arg(
             Arg::new("tps")
@@ -277,6 +286,12 @@ async fn main() {
     };
 
     let kaspa_addr = Address::new(address_prefix, ADDRESS_VERSION, &schnorr_key.x_only_public_key().0.serialize());
+
+    if let Some(rounds) = args.pq_rounds {
+        assert_eq!(args.network, NetworkType::Devnet, "--pq-rounds requires --network devnet");
+        pq::run(&rpc_client, kaspa_addr, schnorr_key, rounds).await;
+        return;
+    }
 
     let kaspa_to_addr = args.addr.as_ref().map_or_else(|| kaspa_addr.clone(), |addr_str| Address::try_from(addr_str.clone()).unwrap());
 
