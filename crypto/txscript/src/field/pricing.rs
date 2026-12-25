@@ -252,3 +252,109 @@ fn tower_multiplication_pricing() {
         println!("Validated {case_count} field cases of {FIXTURES} fixtures each and {FIXTURES} Schnorr signatures");
     }
 }
+
+// The scalar loop runs in the kernel without VM overhead, so it is a lower bound for the scalar opcodes.
+#[test]
+#[ignore = "timing benchmark; run in release mode with --ignored --nocapture --test-threads=1"]
+fn vector_opcode_pricing() {
+    let preflight = std::env::var("FIELD_PRICING_PREFLIGHT").is_ok_and(|v| v == "1");
+    if !preflight {
+        println!("\nfield_pricing,case,bytes,wide_degree,narrow_degree,n,m,units,median_ns,scalar_ns");
+    }
+    benchmark_schnorr(preflight);
+    for width in [1usize, 3, 4, 7, 8, 9, 16, 17, 32, 33, 64, 65, 128, 256, 512] {
+        let sizes: &[(usize, usize)] = match width {
+            ..=32 => &[(1, 1), (1, 64), (4, 16), (16, 1), (63, 4), (1024, 1)],
+            33..=128 => &[(1, 1), (1, 16), (8, 1), (63, 1)],
+            _ => &[(1, 1), (8, 1)],
+        };
+        let pairs: &[(usize, usize)] = match width {
+            ..=32 => &[(1, 1), (4, 1), (2, 2), (4, 2), (4, 4), (16, 1), (16, 16), (64, 64)],
+            33..=128 => &[(1, 1), (4, 1), (4, 4), (16, 16)],
+            _ => &[(1, 1), (4, 1), (4, 4)],
+        };
+        for &(wide, narrow) in pairs {
+            for &(n, m) in sizes.iter().filter(|(n, m)| wide * narrow * n * m <= 1 << 18) {
+                vector_case(width, wide, narrow, n, m, preflight);
+            }
+        }
+    }
+}
+
+fn vector_case(width: usize, wide: usize, narrow: usize, n: usize, m: usize, preflight: bool) {
+    let mut fixture = fixture(width, wide, false, true, 0);
+    let (left, right) = (&fixture.left, &fixture.right[..narrow * width]);
+    let field = &mut fixture.field;
+    let mut report = |name: &str, units: u64, mut vector: Operation, mut scalar: Operation| {
+        assert_eq!(vector(field), scalar(field), "{name}, {width} bytes, degrees {wide} and {narrow}, {m} by {n}");
+        if !preflight {
+            let ns = median_ns(|| (0..FIXTURES).for_each(|_| _ = black_box(vector(field))));
+            // Long scalar loops add no information.
+            let scalar = if n <= 16 { median_ns(|| (0..FIXTURES).for_each(|_| _ = black_box(scalar(field)))) } else { f64::NAN };
+            println!("field_pricing,{name},{width},{wide},{narrow},{n},{m},{units},{ns:.0},{scalar:.0}");
+        }
+    };
+
+    let (a, b) = (right.repeat(n * m), left.repeat(n));
+    let units = Field::define(&fixture.modulus, &fixture.levels).unwrap().dot_units(a.len(), b.len(), n, m).unwrap();
+    let scalar_dot = |field: &mut Field| {
+        let mut out = vec![];
+        for row in a.chunks(n * right.len()) {
+            let mut sum = vec![0; left.len()];
+            for (x, y) in row.chunks(right.len()).zip(b.chunks(left.len())) {
+                let product = field.apply(FieldOp::Mul, x, y).unwrap();
+                sum = field.apply(FieldOp::Add, &sum, &product).unwrap();
+            }
+            out.extend(sum);
+        }
+        out
+    };
+    report("dot", units, Box::new(|field| field.dot(black_box(&a), black_box(&b), n, m).unwrap()), Box::new(scalar_dot));
+
+    if n > 63 {
+        return;
+    }
+    let (init, bases, bits) = (left.repeat(m), right.repeat(n * m), u64::MAX >> (64 - n));
+    let units = Field::define(&fixture.modulus, &fixture.levels).unwrap().bit_product_units(init.len(), bases.len(), n, m).unwrap();
+    let scalar_product = |field: &mut Field| {
+        let mut out = vec![];
+        for (init, bases) in init.chunks(left.len()).zip(bases.chunks(n * right.len())) {
+            let start = init.to_vec();
+            out.extend(bases.chunks(right.len()).fold(start, |value, base| field.apply(FieldOp::Mul, &value, base).unwrap()));
+        }
+        out
+    };
+    let product = |field: &mut Field| field.bit_product(black_box(&init), black_box(&bases), bits, n, m).unwrap();
+    report("bit_product", units, Box::new(product), Box::new(scalar_product));
+}
+
+type Operation<'a> = Box<dyn FnMut(&mut Field) -> Vec<u8> + 'a>;
+
+#[test]
+#[ignore = "timing benchmark; run in release mode with --ignored --nocapture --test-threads=1"]
+fn gather_pricing() {
+    println!("\nfield_pricing,case,width,count,source,median_ns");
+    benchmark_schnorr(false);
+    for (width, count) in [
+        (1usize, 1usize),
+        (1, 100_000),
+        (4, 1),
+        (4, 100),
+        (4, 10_000),
+        (16, 100),
+        (16, 10_000),
+        (32, 10_000),
+        (1_000, 1_000),
+        (100_000, 10),
+    ] {
+        for source in [count.min(1_000_000 / width).min(65_535), (1_000_000 / width).min(65_535)] {
+            let src = vec![7u8; source * width];
+            // Scattered indices defeat the prefetcher.
+            let indices: Vec<u8> = (0..count).flat_map(|i| ((i * 40_503 % source) as u16).to_le_bytes()).collect();
+            let ns = median_ns(|| {
+                (0..FIXTURES).for_each(|_| _ = black_box(crate::opcodes::gather(black_box(&src), black_box(&indices), width).unwrap()))
+            });
+            println!("field_pricing,gather,{width},{count},{source},{ns:.0}");
+        }
+    }
+}

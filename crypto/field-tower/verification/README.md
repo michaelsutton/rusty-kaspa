@@ -13,6 +13,7 @@ Txscript enables the crate’s `residues` feature. [Txscript caller](../../txscr
 | Arithmetic | Addition, subtraction and multiplication at equal or mixed levels, including optimized branches, termination, indexing and scratch bounds | [Generic API](aeneas/PublicTheorems.lean) |
 | Coefficients to bytes | Low-first canonical encoding, exact result width and both round trips on complete coefficients | [Codec](aeneas/CodecTheorems.lean) |
 | Production API | Exact result or error for arbitrary byte slices, tower reuse after success or failure, and scheduled operation counts | [Production API](aeneas/ResidueTheorems.lean) |
+| Vector opcodes | The algorithms of the dot product with late reduction, the bit product and gather. Their Rust loops are tested against scalar operations, not proved | [Vector opcodes](#vector-opcodes) |
 | Independent Anneal check | `reduction_index` with overflow checks disabled. The separate multiply-accumulate check remains open | [Specification](index/Spec.lean), [diagnostic](#inspect-the-open-anneal-multiplication-goals) |
 
 ## Reading guide
@@ -20,6 +21,16 @@ Txscript enables the crate’s `residues` feature. [Txscript caller](../../txscr
 1. Start with [TowerSpec.lean](TowerSpec.lean) and [TowerTheorems.lean](TowerTheorems.lean) for the mathematical operations and their guarantees.
 2. Read [PublicSpec.lean](aeneas/PublicSpec.lean) and [PublicTheorems.lean](aeneas/PublicTheorems.lean) for the generic byte API, including mixed-level operations and error cases.
 3. Read [ResidueSpec.lean](aeneas/ResidueSpec.lean) and [ResidueTheorems.lean](aeneas/ResidueTheorems.lean) for the production API. The first statement covers `ResidueTower::define` followed by `ResidueTower::apply`.
+
+## Vector opcodes
+
+| Opcode | What Lean proves |
+| --- | --- |
+| `OpFieldDot` | Summing first and reducing once gives the same coefficients as separate operations ([`dot_eq_separateDot`](TowerSums.lean)). $2^{64}$ products fit in the [wide sums](../src/sums.rs) (`sum_fits`). |
+| `OpFieldBitProduct` | The result is the only element equal to the initial value times the selected bases ([`bitProduct_unique`](TowerVectors.lean)). |
+| `OpGather` | Each block of the result is the element its index names, and the opcode fails exactly when an index names none ([`gather_correct`, `gather_fails_iff`](TowerVectors.lean)). |
+
+These proofs are part of the standalone mathematics. The extraction does not include [`vector.rs`](../src/vector.rs) and [`sums.rs`](../src/sums.rs). Both use the verified arithmetic, codec and multiplication kernel without changes.
 
 ## Remaining assumptions and scope
 

@@ -31,6 +31,35 @@ Each cell shows the previous value followed by the new value. The margin column 
 - The [isolated benchmark](../../txscript/src/field/pricing.rs) measured 596 operations. Exactly 58 multiplication cases changed price. The lowest margin across all isolated cases was 2.40× at 32 bytes and degree 16.
 - The 70-query STWO replay retained 6,058,157 compute mass across 17 transactions. M31 uses the one-limb backend. Removing the transaction-size and output-script charges leaves 439.10 million committed script units, including 20.08 million for setup and 29.89–29.98 million per five-query batch. This excludes the per-input free allowance.
 
+## Vector opcodes
+
+`OpFieldDot` and `OpFieldBitProduct` charge for the steps counted by [`VectorCounts`](../src/vector.rs) before any work.
+
+| Step | One limb | L limbs |
+| --- | ---: | --- |
+| Call | 1,500 | 1,500 |
+| Coefficient decoded or encoded | 24 | 30 + 4L + 2L² |
+| Product added to a sum | 7 | 2 + 5L + 6L² |
+| Sum reduced | 200 | 30 + 120L + 6L² |
+| Product with its own reduction | 26 | 5 + 76L + 13L² |
+
+One-limb moduli of 1 to 3 or 5 to 7 bytes pay 55 per coefficient, because their residues are read with a slower copy. `OpGather` charges 500 units and 10 per element.
+
+**The lowest margin over Schnorr was 2.15×** in 762 cases up to 32 bytes (AMD Ryzen 7 5800HS, Windows, one trial). Larger moduli were timed in an earlier trial, where these prices give at least 2.67×. Please repeat this on the reference machine.
+
+| QM31 pairs | Separate opcodes | `OpFieldDot` |
+| ---: | ---: | ---: |
+| 1 | 10,036 | 4,168 |
+| 64 | 642,304 | 23,060 |
+| 1,024 | 10,276,864 | 315,160 |
+
+A STWO proof with blowup 2^7 and 15 queries, verified by one script:
+
+| Opcodes | Compute mass | Transient mass | One transaction |
+| --- | ---: | ---: | --- |
+| The six above | 1,687,598 | 1,493,712 | no |
+| With the vector opcodes | 428,825 | 800,220 | yes |
+
 ## Reproduction
 
 Run from the repository root in release mode. Set `FIELD_PRICING_REVERSE=1` for the second pass of the isolated benchmark and append `-- --reverse` for the second VM pass.

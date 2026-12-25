@@ -4,9 +4,9 @@
 // [FIPS197 n]: NIST FIPS 197 (2023 update), section or equation n. https://doi.org/10.6028/NIST.FIPS.197-upd1
 // Code references are formatted as `owner/repo@commit path:lines`.
 
-use crate::TxScriptError;
+use crate::{MAX_SCRIPT_ELEMENT_SIZE, TxScriptError};
 pub use kaspa_field_tower::FieldOp;
-use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError};
+use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError, VectorCounts};
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
@@ -24,9 +24,17 @@ const ADD_NUMBER_UNITS: [u64; 3] = [435, 58, 59];
 const MUL_CALL_UNITS: u64 = 1_020;
 const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
 const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
+// A vector operation: the price for the call, then for each step that `VectorCounts` counts:
+// a coefficient, a product, a sum, and a product with its own reduction. One limb uses native integers.
+// Residues of 4 or 8 bytes are read as one integer. The other widths of one limb need a slower copy.
+const VECTOR_CALL_UNITS: u64 = 1_500;
+const VECTOR_WORD_UNITS: [u64; 4] = [24, 7, 200, 26];
+const VECTOR_PARTIAL_WORD_UNITS: [u64; 4] = [55, 7, 200, 26];
+const VECTOR_LIMB_UNITS: [[u64; 3]; 4] = [[30, 4, 2], [2, 5, 6], [30, 120, 6], [5, 76, 13]];
 
 pub struct Field {
     math: ResidueTower,
+    width: usize,
     limbs: u64,
 }
 
@@ -54,7 +62,7 @@ impl Field {
             }
             DefineError::Tower(error) => field_error(error),
         })?;
-        Ok(Self { math, limbs: pricing_limbs(p.len()) })
+        Ok(Self { math, width: p.len(), limbs: pricing_limbs(p.len()) })
     }
 
     /// Applies the given operation to the field elements `a` and `b`.
@@ -66,6 +74,28 @@ impl Field {
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
         let (degree, products) = self.math.operation_counts(op, width).map_err(field_error)?;
         Ok(operation_units(op, self.limbs, degree, products))
+    }
+
+    /// Returns the number of units for [`Self::dot`] from the operand lengths.
+    pub fn dot_units(&self, a: usize, b: usize, n: usize, m: usize) -> Result<u64, TxScriptError> {
+        let counts = self.math.dot_counts(a, b, n, m).map_err(field_error)?;
+        vector_units(self.width, self.limbs, counts)
+    }
+
+    /// Multiplies an m by n matrix, given by rows, by a vector of n elements.
+    pub fn dot(&mut self, a: &[u8], b: &[u8], n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        self.math.dot(a, b, n, m).map_err(field_error)
+    }
+
+    /// Returns the number of units for [`Self::bit_product`] from the operand lengths.
+    pub fn bit_product_units(&self, init: usize, bases: usize, n: usize, m: usize) -> Result<u64, TxScriptError> {
+        let counts = self.math.bit_product_counts(init, bases, n, m).map_err(field_error)?;
+        vector_units(self.width, self.limbs, counts)
+    }
+
+    /// Multiplies each of m elements by those of its n bases whose bit is set in `bits`.
+    pub fn bit_product(&mut self, init: &[u8], bases: &[u8], bits: u64, n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        self.math.bit_product(init, bases, bits, n, m).map_err(field_error)
     }
 
     /// Computes the definition charge from the encoded lengths before validation.
@@ -101,6 +131,25 @@ fn operation_units(op: FieldOp, limbs: u64, d: usize, count: u128) -> u64 {
         }
     };
     u64::try_from(units).unwrap_or(u64::MAX)
+}
+
+/// Checks the size of the result and prices the counted steps.
+fn vector_units(width: usize, limbs: u64, counts: VectorCounts) -> Result<u64, TxScriptError> {
+    let size = usize::try_from(counts.encoded.saturating_mul(width as u128)).unwrap_or(usize::MAX);
+    if size > MAX_SCRIPT_ELEMENT_SIZE {
+        return Err(TxScriptError::ElementTooBig(size, MAX_SCRIPT_ELEMENT_SIZE));
+    }
+    let prices = match (limbs, width) {
+        (1, 4 | 8) => VECTOR_WORD_UNITS.map(u128::from),
+        (1, _) => VECTOR_PARTIAL_WORD_UNITS.map(u128::from),
+        _ => VECTOR_LIMB_UNITS.map(|numbers| price(numbers, limbs)),
+    };
+    let steps = [counts.decoded.saturating_add(counts.encoded), counts.products, counts.sums, counts.reduced_products];
+    let units = steps
+        .into_iter()
+        .zip(prices)
+        .fold(u128::from(VECTOR_CALL_UNITS), |units, (count, price)| units.saturating_add(count.saturating_mul(price)));
+    Ok(u64::try_from(units).unwrap_or(u64::MAX))
 }
 
 fn field_error(error: TowerError) -> TxScriptError {
@@ -418,6 +467,22 @@ mod tests {
                 }
             }
             let w = width_of(p);
+            for &(da, db) in pairs {
+                let (n, m) = (3, 2);
+                let (a, b) = (random_element(&mut rng, p, da * n * m), random_element(&mut rng, p, db * n));
+                let sums = a.chunks(w * da * n).flat_map(|row| {
+                    row.chunks(w * da).zip(b.chunks(w * db)).fold(vec![0; w * da.max(db)], |sum, (x, y)| {
+                        let product = big.apply(FieldOp::Mul, x, y).unwrap();
+                        big.apply(FieldOp::Add, &sum, &product).unwrap()
+                    })
+                });
+                assert_eq!(field.dot(&a, &b, n, m).unwrap(), sums.collect::<Vec<_>>(), "p {p}");
+                let counts = big.dot_counts(a.len(), b.len(), n, m).unwrap();
+                assert_eq!(field.dot_units(a.len(), b.len(), n, m), vector_units(w, limbs, counts), "p {p}");
+                let value = big.apply(FieldOp::Mul, &b[..w * db], &a[w * da..2 * w * da]).unwrap();
+                let value = big.apply(FieldOp::Mul, &value, &a[2 * w * da..3 * w * da]).unwrap();
+                assert_eq!(field.bit_product(&b[..w * db], &a[..3 * w * da], 0b110, 3, 1).unwrap(), value, "p {p}");
+            }
             for not_canonical in [limb(p, w), vec![0xff; w]] {
                 assert!(field.apply(FieldOp::Add, &not_canonical, &limb(&one, w)).is_err(), "p {p}");
                 assert!(big.apply(FieldOp::Add, &not_canonical, &limb(&one, w)).is_err(), "p {p}");
@@ -480,6 +545,23 @@ mod tests {
         assert_eq!(qm31.units(FieldOp::Mul, 16).unwrap(), 1_020 + 4 * 687 + 25 * 120);
         // The description of the QM31 tower has 7 coefficients.
         assert_eq!(Field::define_units(&P.to_le_bytes(), m31_levels().len()), 6_000 + 7 * 525);
+    }
+
+    #[test]
+    fn vector_prices_follow_the_counted_steps() {
+        let qm31 = m31_tower();
+        assert_eq!(qm31.dot_units(4 * 8, 16 * 8, 8, 1).unwrap(), 1_500 + 24 * (8 + 32 + 4) + 7 * 32 + 200 * 4);
+        assert_eq!(qm31.dot_units(16 * 8, 16 * 8, 8, 1).unwrap(), 1_500 + 24 * (32 + 32 + 4) + 7 * 128 + 200 * 9 + 26 * 8);
+        assert_eq!(qm31.bit_product_units(16, 8 * 5, 5, 1).unwrap(), 1_500 + 24 * (4 + 10 + 4) + 26 * 5 * 10);
+        let fermat = Field::define(&[1, 0, 1], &[]).unwrap();
+        assert_eq!(fermat.dot_units(3 * 5, 3 * 5, 5, 1).unwrap(), 1_500 + 55 * (5 + 5 + 1) + 7 * 5 + 200);
+        // Four limbs: a coefficient is 78 units, a product 118, a sum 606 and a reduced product 517.
+        let bn = Field::define(&[0xff; 32], &[]).unwrap();
+        assert_eq!(bn.dot_units(32 * 6, 32 * 3, 3, 2).unwrap(), 1_500 + 78 * (6 + 3 + 2) + 118 * 6 + 606 * 2);
+        assert_eq!(bn.bit_product_units(32, 32 * 3, 3, 1).unwrap(), 1_500 + 78 * 5 + 517 * 3);
+        // The size of the result is checked before a price is given.
+        assert_eq!(qm31.dot_units(4 * 62_500, 16, 1, 62_500).err(), None);
+        assert_eq!(qm31.dot_units(4 * 62_501, 16, 1, 62_501), Err(TxScriptError::ElementTooBig(1_000_016, 1_000_000)));
     }
 
     /// This benchmark measures BN254 tower operations on each base-field backend and on the Arkworks `Fq12` type.

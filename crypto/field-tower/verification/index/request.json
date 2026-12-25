@@ -12,7 +12,8 @@
     "cfg": [],
     "env": {},
     "source_files": [
-      "src/lib.rs"
+      "src/lib.rs",
+      "src/vector.rs"
     ]
   },
   "scope": {
