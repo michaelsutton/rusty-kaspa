@@ -105,7 +105,7 @@ pub fn cli() -> Command {
             Arg::new("pq-rounds")
                 .long("pq-rounds")
                 .value_parser(clap::value_parser!(u32).range(1..))
-                .help("Devnet only. Spend WOTS+C and SLH-DSA P2SH outputs with field and hash checks. Requires --utxoindex and PQ activation. Interrupting a batch loses the in-flight devnet funds."),
+                .help("Spend WOTS+C and SLH-DSA P2SH outputs with field and hash checks on testnet-14 (--network testnet) or PQ-enabled devnet. Requires --utxoindex. Interrupting a batch loses the in-flight funds."),
         )
         .arg(Arg::new("private-key").long("private-key").short('k').value_name("private-key").help("Private key in hex format"))
         .arg(
@@ -288,7 +288,6 @@ async fn main() {
     let kaspa_addr = Address::new(address_prefix, ADDRESS_VERSION, &schnorr_key.x_only_public_key().0.serialize());
 
     if let Some(rounds) = args.pq_rounds {
-        assert_eq!(args.network, NetworkType::Devnet, "--pq-rounds requires --network devnet");
         pq::run(&rpc_client, kaspa_addr, schnorr_key, rounds).await;
         return;
     }
