@@ -1609,6 +1609,83 @@
     "OpFieldDefine rejects a modulus padded with a high zero byte"
   ],
   [
+    "0x08 0x0200000003000000 0x08 0x0500000007000000 2 1",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_DOT 0x04 0x1f000000 EQUAL",
+    "",
+    "OK",
+    "OpFieldDot: 2 * 5 + 3 * 7 = 31"
+  ],
+  [
+    "0x08 0x0200000003000000 0x10 0x01000000020000000300000004000000 1 2",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_DOT 0x20 0x020000000400000006000000080000000300000006000000090000000c000000 EQUAL",
+    "",
+    "OK",
+    "OpFieldDot scales a QM31 element by each of two M31 rows"
+  ],
+  [
+    "0x08 0x0200000003000000 0x08 0x05000000ffffff7f 2 1",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_DOT",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldDot rejects non-canonical coefficients"
+  ],
+  [
+    "0x08 0x0200000003000000 0x08 0x0500000007000000 0 1",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_DOT",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldDot rejects an empty row"
+  ],
+  [
+    "0x04 0x02000000 0x0c 0x030000000500000007000000 5 3 1",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_BIT_PRODUCT 0x04 0x2a000000 EQUAL",
+    "",
+    "OK",
+    "OpFieldBitProduct: bits 0 and 2 select 2 * 3 * 7 = 42"
+  ],
+  [
+    "0x04 0x02000000 0x0c 0x030000000500000007000000 8 3 1",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_BIT_PRODUCT",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldBitProduct rejects a selector with more bits than bases"
+  ],
+  [
+    "0x06 0x616162626363 0x06 0x02000000ffff 2",
+    "GATHER 0x06 0x636361610000 EQUAL",
+    "",
+    "OK",
+    "OpGather copies elements 2 and 0, then a zero element"
+  ],
+  [
+    "0x06 0x616162626363 0x02 0x0300 2",
+    "GATHER",
+    "",
+    "UNKNOWN_ERROR",
+    "OpGather rejects an index past the end"
+  ],
+  [
+    "",
+    "FIELD_DOT",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpFieldDot errors on empty stack"
+  ],
+  [
+    "",
+    "FIELD_BIT_PRODUCT",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpFieldBitProduct errors on empty stack"
+  ],
+  [
+    "",
+    "GATHER",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpGather errors on empty stack"
+  ],
+  [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",
     "BLAKE3_WITH_KEY 0x20 0x3f273d8cd6fbf7ccf9989dea311053c49a59914743acb835549ed6106f3c2554 EQUAL",
     "",
@@ -4868,19 +4945,22 @@
     "1",
     "IF 0xe6 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "FIELD_DOT is enabled after PQ activation"
   ],
   [
     "1",
     "IF 0xe7 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "GATHER is enabled after PQ activation"
   ],
   [
     "1",
     "IF 0xe8 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "FIELD_BIT_PRODUCT is enabled after PQ activation"
   ],
   [
     "1",

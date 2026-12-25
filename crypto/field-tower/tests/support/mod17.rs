@@ -35,3 +35,19 @@ impl Base for Mod17 {
         ((*a as u16 * *b as u16) % 17) as u8
     }
 }
+
+impl SumBase for Mod17 {
+    type Sum = u64;
+
+    fn sum_zero(&self) -> u64 {
+        0
+    }
+
+    fn sum_add_mul(&self, sum: &mut u64, a: &u8, b: &u8) {
+        *sum += u64::from(*a) * u64::from(*b);
+    }
+
+    fn sum_reduce(&self, sum: &u64) -> u8 {
+        (sum % 17) as u8
+    }
+}

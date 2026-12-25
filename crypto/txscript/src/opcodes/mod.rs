@@ -128,6 +128,35 @@ fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxSc
     vm.dstack.push(out.into())
 }
 
+/// Reads a positive element count from the stack.
+fn element_count(value: i64) -> Result<usize, TxScriptError> {
+    usize::try_from(value)
+        .ok()
+        .filter(|count| (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(count))
+        .ok_or_else(|| TxScriptError::InvalidState(format!("element count {value} is out of range")))
+}
+
+const GATHER_CALL_UNITS: u64 = 500;
+const GATHER_UNITS_PER_ELEMENT: u64 = 10;
+
+/// Copies the elements of `src` at the little-endian u16 indices. Index 0xffff gives a zero element.
+pub(crate) fn gather(src: &[u8], indices: &[u8], width: usize) -> Result<Vec<u8>, TxScriptError> {
+    let mut out = Vec::with_capacity(indices.len() / 2 * width);
+    for index in indices.chunks_exact(2) {
+        match u16::from_le_bytes([index[0], index[1]]) {
+            u16::MAX => out.resize(out.len() + width, 0),
+            index => {
+                let start = usize::from(index) * width;
+                let element = src.get(start..start + width);
+                out.extend_from_slice(
+                    element.ok_or_else(|| TxScriptError::InvalidState(format!("element index {index} is out of range")))?,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) struct OpCode<const CODE: u8> {
     data: Vec<u8>,
 }
@@ -1720,9 +1749,60 @@ opcode_list! {
         Ok(())
     }
 
-    opcode OpUnknown230<0xe6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // [a b n m] -> [m sums]. Multiplies m rows of n elements by a vector of n elements.
+    opcode OpFieldDot<0xe6, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [n, m]: [i64; 2] = vm.dstack.pop_items()?;
+        let [a, b] = vm.dstack.pop_raw()?;
+        let (n, m) = (element_count(n)?, element_count(m)?);
+        let mut field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+        vm.consume_script_units(ScriptUnits(field.dot_units(a.len(), b.len(), n, m)?))?;
+        let out = field.dot(&a, &b, n, m)?;
+        vm.field = Some(field);
+        vm.dstack.push(out.into())
+    }
+
+    // [src indices width] -> [elements]. Needs no field.
+    opcode OpGather<0xe7, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [width]: [i64; 1] = vm.dstack.pop_items()?;
+        let [src, indices] = vm.dstack.pop_raw()?;
+        let width = element_count(width)?;
+        if indices.is_empty() || !indices.len().is_multiple_of(2) || !src.len().is_multiple_of(width) {
+            return Err(TxScriptError::InvalidState("operand lengths do not match the gather width".to_string()));
+        }
+        let count = indices.len() / 2;
+        let size = count.saturating_mul(width);
+        if size > MAX_SCRIPT_ELEMENT_SIZE {
+            return Err(TxScriptError::ElementTooBig(size, MAX_SCRIPT_ELEMENT_SIZE));
+        }
+        vm.consume_script_units(ScriptUnits(GATHER_CALL_UNITS + GATHER_UNITS_PER_ELEMENT * count as u64))?;
+        vm.dstack.push(gather(&src, &indices, width)?.into())
+    }
+
+    // [init bases bits n m] -> [m products]. Row r is init[r] times each bases[r * n + i] with bit i of `bits` set.
+    opcode OpFieldBitProduct<0xe8, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [bits, n, m]: [i64; 3] = vm.dstack.pop_items()?;
+        let [init, bases] = vm.dstack.pop_raw()?;
+        let (n, m) = (element_count(n)?, element_count(m)?);
+        // The selector has n bits, and 63 bits is the largest non-negative script number.
+        if bits < 0 || n > 63 || bits as u64 >> n != 0 {
+            return Err(TxScriptError::InvalidState("selector does not fit the number of bases".to_string()));
+        }
+        let mut field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+        vm.consume_script_units(ScriptUnits(field.bit_product_units(init.len(), bases.len(), n, m)?))?;
+        let out = field.bit_product(&init, &bases, bits as u64, n, m)?;
+        vm.field = Some(field);
+        vm.dstack.push(out.into())
+    }
+
     opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown235<0xeb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1898,9 +1978,9 @@ mod test {
             opcodes::OpFieldMul::empty().expect("Should accept empty"),
             opcodes::OpMerkleFold::empty().expect("Should accept empty"),
             opcodes::OpFieldDefine::empty().expect("Should accept empty"),
-            opcodes::OpUnknown230::empty().expect("Should accept empty"),
-            opcodes::OpUnknown231::empty().expect("Should accept empty"),
-            opcodes::OpUnknown232::empty().expect("Should accept empty"),
+            opcodes::OpFieldDot::empty().expect("Should accept empty"),
+            opcodes::OpGather::empty().expect("Should accept empty"),
+            opcodes::OpFieldBitProduct::empty().expect("Should accept empty"),
             opcodes::OpUnknown233::empty().expect("Should accept empty"),
             opcodes::OpUnknown234::empty().expect("Should accept empty"),
             opcodes::OpUnknown235::empty().expect("Should accept empty"),

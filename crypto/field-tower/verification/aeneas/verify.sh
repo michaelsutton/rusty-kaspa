@@ -44,6 +44,7 @@ tower_modules=(
     TowerSpec TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerQuotient TowerEncoding
     TowerConvolution TowerRemainder TowerReduction TowerElements TowerSubtraction TowerProduct TowerShortcuts TowerNormalForm
     TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique TowerExamples TowerTheorems TowerAdditionalTheorems
+    TowerSums TowerVectors
 )
 (
     cd -- "$script_dir/.."

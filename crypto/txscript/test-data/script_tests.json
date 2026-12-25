@@ -1343,6 +1343,27 @@
     "FIELD_DEFINE is disabled before PQ activation"
   ],
   [
+    "0 0 1 1 0",
+    "FIELD_DOT",
+    "",
+    "BAD_OPCODE",
+    "FIELD_DOT is disabled before PQ activation"
+  ],
+  [
+    "0 0 0 1 1 0",
+    "FIELD_BIT_PRODUCT",
+    "",
+    "BAD_OPCODE",
+    "FIELD_BIT_PRODUCT is disabled before PQ activation"
+  ],
+  [
+    "0 0 1",
+    "GATHER",
+    "",
+    "BAD_OPCODE",
+    "GATHER is disabled before PQ activation"
+  ],
+  [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",
     "BLAKE3_WITH_KEY 0x20 0x3f273d8cd6fbf7ccf9989dea311053c49a59914743acb835549ed6106f3c2554 EQUAL",
     "",

@@ -1,4 +1,4 @@
-use kaspa_field_tower::{Base, FieldOp, Tower, TowerError};
+use kaspa_field_tower::{Base, FieldOp, SumBase, Tower, TowerError, VectorCounts};
 
 include!("support/mod17.rs");
 
@@ -142,4 +142,90 @@ fn rejects_degree_258_from_two_layers() {
     assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
     descriptor.extend([0; 258]);
     assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
+}
+
+// Levels of degree 1, 2, 6 and 12 with dense, sparse and zero reduction polynomials.
+const MIXED: &[u8] = &[2, 3, 0, 3, 1, 1, 2, 0, 3, 1, 2, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+
+fn elements(seed: usize, count: usize) -> Vec<u8> {
+    (0..count).map(|i| ((i * i * 7 + i * 5 + seed * 11) % 17) as u8).collect()
+}
+
+#[test]
+fn dot_matches_scalar_operations_at_every_pair_of_levels() {
+    let mut tower = Tower::new(Mod17, MIXED).unwrap();
+    for da in [1, 2, 6, 12] {
+        for db in [1, 2, 6, 12] {
+            for (n, m) in [(1, 1), (5, 1), (1, 4), (7, 3), (256, 1), (600, 2)] {
+                let (a, b) = (elements(da, da * n * m), elements(db + 3, db * n));
+                let expected: Vec<u8> = a
+                    .chunks(da * n)
+                    .flat_map(|row| {
+                        row.chunks(da).zip(b.chunks(db)).fold(vec![0; da.max(db)], |sum, (x, y)| {
+                            let product = tower.apply(FieldOp::Mul, x, y).unwrap();
+                            tower.apply(FieldOp::Add, &sum, &product).unwrap()
+                        })
+                    })
+                    .collect();
+                assert_eq!(tower.dot(&a, &b, n, m).unwrap(), expected, "degrees {da} and {db}, {m} by {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bit_product_matches_scalar_operations_at_every_pair_of_levels() {
+    let mut tower = Tower::new(Mod17, MIXED).unwrap();
+    for di in [1, 2, 6, 12] {
+        for db in [1, 2, 6, 12] {
+            for (n, m, bits) in [(1, 1, 0u64), (1, 1, 1), (5, 1, 0b10110), (5, 3, 0b01001), (3, 2, 0b111)] {
+                let (init, bases) = (elements(di, di * m), elements(db + 5, db * n * m));
+                let mut expected = vec![];
+                for (init, bases) in init.chunks(di).zip(bases.chunks(db * n)) {
+                    let mut value = init.to_vec();
+                    value.resize(di.max(db), 0);
+                    for (_, base) in bases.chunks(db).enumerate().filter(|(i, _)| bits >> i & 1 == 1) {
+                        value = tower.apply(FieldOp::Mul, &value, base).unwrap();
+                    }
+                    expected.extend(value);
+                }
+                assert_eq!(tower.bit_product(&init, &bases, bits, n, m).unwrap(), expected, "degrees {di} and {db}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_operations_reject_bad_lengths_and_elements() {
+    let mut tower = Tower::new(Mod17, &[2, 3, 0]).unwrap();
+    let (width, canonical) = (Err(TowerError::InvalidOperandWidth), Err(TowerError::NonCanonicalElement));
+    for (a, b, n, m) in [(4, 2, 0, 1), (4, 2, 2, 0), (5, 2, 2, 1), (4, 3, 2, 1), (6, 2, 2, 1), (0, 0, 1, 1), (4, 2, usize::MAX, 2)] {
+        assert_eq!(tower.dot(&elements(1, a), &elements(2, b), n, m), width);
+        assert_eq!(tower.dot_counts(a, b, n, m), Err(TowerError::InvalidOperandWidth));
+    }
+    for (init, bases, n, m) in [(1, 4, 0, 1), (1, 4, 4, 0), (3, 4, 4, 1), (1, 5, 4, 1), (1, 4, usize::MAX, 2)] {
+        assert_eq!(tower.bit_product(&elements(1, init), &elements(2, bases), 0, n, m), width);
+        assert_eq!(tower.bit_product_counts(init, bases, n, m), Err(TowerError::InvalidOperandWidth));
+    }
+    assert_eq!(tower.dot(&[1, 17], &[1, 1], 2, 1), canonical);
+    assert_eq!(tower.dot(&[1, 1], &[1, 17], 2, 1), canonical);
+    assert_eq!(tower.bit_product(&[17], &[1], 0, 1, 1), canonical);
+    // A base that is not selected is still checked.
+    assert_eq!(tower.bit_product(&[1], &[1, 17], 1, 2, 1), canonical);
+    // The buffers stay usable after an error.
+    assert_eq!(tower.dot(&[1, 2], &[3, 4], 2, 1).unwrap(), [11]);
+}
+
+#[test]
+fn vector_counts_follow_the_tower() {
+    // Unreduced products have 1, 3 and 15 slots. Reductions use 1 product at level 1 and 5 + 2 * 3 * 5 at level 2.
+    let tower = Tower::new(Mod17, &[2, 3, 0, 3, 1, 1, 2, 0, 3, 1]).unwrap();
+    let counts =
+        |decoded, products, sums, reduced_products, encoded| Ok(VectorCounts { decoded, products, sums, reduced_products, encoded });
+    assert_eq!(tower.dot_counts(4 * 5, 4, 4, 5), counts(24, 20, 5, 0, 5));
+    assert_eq!(tower.dot_counts(4 * 5, 6 * 4, 4, 5), counts(44, 120, 30, 0, 30));
+    assert_eq!(tower.dot_counts(2 * 4 * 5, 6 * 4, 4, 5), counts(64, 240, 45, 15, 30));
+    assert_eq!(tower.dot_counts(6 * 4 * 5, 6 * 4, 4, 5), counts(144, 720, 75, 175, 30));
+    assert_eq!(tower.bit_product_counts(6 * 5, 4 * 5, 4, 5), counts(50, 0, 0, 120, 30));
+    assert_eq!(tower.bit_product_counts(5, 6 * 4 * 5, 4, 5), counts(125, 0, 0, 20 * 75, 30));
 }

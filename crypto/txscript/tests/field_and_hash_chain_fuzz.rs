@@ -96,6 +96,48 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
     Some(f)
 }
 
+fn number(s: &mut Vec<u8>, n: usize) {
+    match n {
+        0 => s.push(OpFalse),
+        1..=16 => s.push(Op1 + n as u8 - 1),
+        _ => push(s, &[n as u8]),
+    }
+}
+
+fn vector_op(rng: &mut StdRng, s: &mut Vec<u8>, f: &Defined) {
+    let (n, m) = (rng.gen_range(1..=6usize), rng.gen_range(1..=3usize));
+    let (da, db) = (f.degrees[rng.gen_range(0..f.degrees.len())], f.degrees[rng.gen_range(0..f.degrees.len())]);
+    // Some counts do not match the operands.
+    let count = if rng.gen_bool(0.1) { rng.gen_range(0..=7) } else { n };
+    match rng.gen_range(0..3) {
+        0 => {
+            push(s, &element(rng, f, da * n * m));
+            push(s, &element(rng, f, db * n));
+            number(s, count);
+            number(s, m);
+            s.push(OpFieldDot);
+        }
+        1 => {
+            push(s, &element(rng, f, da * m));
+            push(s, &element(rng, f, db * n * m));
+            number(s, rng.gen_range(0..1 << n));
+            number(s, count);
+            number(s, m);
+            s.push(OpFieldBitProduct);
+        }
+        _ => {
+            let width = f.w * da;
+            push(s, &element(rng, f, da * n));
+            let indices: Vec<u8> =
+                (0..m).flat_map(|_| [rng.gen_range(0..=n as u16), 0, u16::MAX][rng.gen_range(0..3)].to_le_bytes()).collect();
+            push(s, &indices);
+            number(s, width.min(127));
+            s.push(OpGather);
+        }
+    }
+    s.push(OpDrop);
+}
+
 fn structured_script(rng: &mut StdRng) -> Vec<u8> {
     let mut s = vec![];
     let Some(f) = define(rng, &mut s) else { return s };
@@ -116,6 +158,10 @@ fn structured_script(rng: &mut StdRng) -> Vec<u8> {
             push(&mut s, &(steps as u16).to_le_bytes());
             s.push([OpFalse, Op1, Op2, Op3][rng.gen_range(0..4)]);
             s.extend([OpMerkleFold, OpDrop]);
+            continue;
+        }
+        if rng.gen_bool(0.25) {
+            vector_op(rng, &mut s, &f);
             continue;
         }
         for _ in 0..2 {
@@ -158,7 +204,7 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
                 let n: u32 = rng.gen_range(0..1 << 24);
                 push(&mut s, &n.to_le_bytes()[..3]);
             }
-            6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul][rng.gen_range(0..3)]),
+            6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul, OpFieldDot, OpGather, OpFieldBitProduct][rng.gen_range(0..6)]),
             9 => {
                 let n = rng.gen_range(0..36);
                 let prefix_len = [0, 3, 4, 7, 8, 22, 86, 200][rng.gen_range(0..8)];

@@ -1,7 +1,7 @@
 //! Towers over ordinary residues, using the smallest supported integer that holds the modulus.
 
 use crate::{
-    FieldOp, Tower, TowerError,
+    FieldOp, Tower, TowerError, VectorCounts,
     coefficients::{self, Residues},
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -57,6 +57,34 @@ macro_rules! sizes {
             pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TowerError> {
                 match &mut self.0 {
                     $(Inner::$size(t) => t.apply(op, a, b),)+
+                }
+            }
+
+            /// Count the work of [`Self::dot`] from the operand lengths.
+            pub fn dot_counts(&self, a: usize, b: usize, n: usize, m: usize) -> Result<VectorCounts, TowerError> {
+                match &self.0 {
+                    $(Inner::$size(t) => t.dot_counts(a, b, n, m),)+
+                }
+            }
+
+            /// Multiply an m by n matrix, given by rows, by a vector of n elements.
+            pub fn dot(&mut self, a: &[u8], b: &[u8], n: usize, m: usize) -> Result<Vec<u8>, TowerError> {
+                match &mut self.0 {
+                    $(Inner::$size(t) => t.dot(a, b, n, m),)+
+                }
+            }
+
+            /// Count the work of [`Self::bit_product`] from the operand lengths.
+            pub fn bit_product_counts(&self, init: usize, bases: usize, n: usize, m: usize) -> Result<VectorCounts, TowerError> {
+                match &self.0 {
+                    $(Inner::$size(t) => t.bit_product_counts(init, bases, n, m),)+
+                }
+            }
+
+            /// Multiply each of m elements by those of its n bases whose bit is set in `bits`.
+            pub fn bit_product(&mut self, init: &[u8], bases: &[u8], bits: u64, n: usize, m: usize) -> Result<Vec<u8>, TowerError> {
+                match &mut self.0 {
+                    $(Inner::$size(t) => t.bit_product(init, bases, bits, n, m),)+
                 }
             }
         }

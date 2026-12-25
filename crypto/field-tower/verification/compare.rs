@@ -1,4 +1,4 @@
-use concrete::Base;
+use concrete::{Base, SumBase};
 
 include!("../tests/support/mod17.rs");
 
@@ -64,6 +64,33 @@ impl<'a> TowerPair<'a> {
         assert_eq!(original, concrete, "difference at {descriptor:?}, {a:?} * {b:?}");
         assert_eq!(concrete.len(), a.len().max(b.len()), "wrong width at {descriptor:?}, {a:?} * {b:?}");
         assert!(concrete.iter().all(|&v| v < 17), "noncanonical output at {descriptor:?}, {a:?} * {b:?}");
+        assert_eq!(self.concrete.dot(a, b, 1, 1).unwrap(), original, "dot at {descriptor:?}, {a:?} * {b:?}");
+        assert_eq!(self.concrete.bit_product(a, b, 1, 1, 1).unwrap(), original, "bit product at {descriptor:?}, {a:?} * {b:?}");
+    }
+
+    fn compare_vectors(&mut self, a: &[u8], b: &[u8], bits: u64, n: usize, m: usize) {
+        let (da, db) = (a.len() / (n * m), b.len() / n);
+        let apply = |op, x: &[u8], y: &[u8]| self.original.apply(op, x, y).unwrap();
+        let mut sums = vec![];
+        for row in a.chunks(da * n) {
+            let mut sum = vec![0; da.max(db)];
+            for (x, y) in row.chunks(da).zip(b.chunks(db)) {
+                let product = apply(original::FieldOp::Mul, x, y);
+                sum = apply(original::FieldOp::Add, &sum, &product);
+            }
+            sums.extend(sum);
+        }
+        assert_eq!(self.concrete.dot(a, b, n, m).unwrap(), sums, "dot at {:?}, {a:?} * {b:?}", self.descriptor);
+
+        // The first elements of `b` start the products, and the rows of `a` are the bases.
+        let n = n.min(63);
+        let (init, bases) = (&b[..db], &a[..da * n]);
+        let mut value = init.to_vec();
+        value.resize(da.max(db), 0);
+        for (_, base) in bases.chunks(da).enumerate().filter(|(i, _)| bits >> i & 1 == 1) {
+            value = apply(original::FieldOp::Mul, &value, base);
+        }
+        assert_eq!(self.concrete.bit_product(init, bases, bits, n, 1).unwrap(), value, "bit product at {:?}", self.descriptor);
     }
 }
 
@@ -118,6 +145,16 @@ fn tower_comparisons() -> u64 {
                     tower.compare_mul(&a, &b);
                 }
                 comparisons += 514;
+                for n in [1, 2, 3, 7, 63, 255, 256, 257, 600] {
+                    for m in [1, 3] {
+                        let a = coefficients(&mut state, left_width * n * m);
+                        let b = coefficients(&mut state, right_width * n);
+                        let bits =
+                            u64::from_le_bytes(std::array::from_fn(|_| coefficients(&mut state, 1)[0] * 15)) >> (64 - n.min(63));
+                        tower.compare_vectors(&a, &b, bits, n, m);
+                        tower.compare_vectors(&vec![16; a.len()], &vec![16; b.len()], bits, n, m);
+                    }
+                }
             }
         }
     }

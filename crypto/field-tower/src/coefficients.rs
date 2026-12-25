@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use ruint::Uint;
 
 pub(super) struct Residues<E> {
-    modulus: E,
+    pub(super) modulus: E,
     width: usize,
 }
 

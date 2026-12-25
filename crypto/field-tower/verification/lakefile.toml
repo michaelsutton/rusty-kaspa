@@ -9,5 +9,6 @@ roots = [
   "TowerEncoding", "TowerExamples", "TowerExtension", "TowerExtensionSpec",
   "TowerLaws", "TowerModel", "TowerNormalForm", "TowerOperators", "TowerProduct",
   "TowerQuotient", "TowerRecurrence", "TowerReduction", "TowerRemainder",
-  "TowerShape", "TowerShortcuts", "TowerSparse", "TowerSubtraction", "TowerSpec", "TowerTheorems", "TowerUnique",
+  "TowerShape", "TowerShortcuts", "TowerSparse", "TowerSubtraction", "TowerSpec", "TowerSums", "TowerTheorems", "TowerUnique",
+  "TowerVectors",
 ]

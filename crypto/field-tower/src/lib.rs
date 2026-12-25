@@ -13,6 +13,10 @@ mod coefficients;
 mod residues;
 #[cfg(feature = "residues")]
 pub use residues::{BACKEND_BYTE_WIDTHS, DefineError, ResidueTower};
+#[cfg(feature = "residues")]
+mod sums;
+mod vector;
+pub use vector::{SumBase, VectorCounts};
 
 // Reference tags:
 // [HAC n]: "Handbook of Applied Cryptography", item or section n. https://cacr.uwaterloo.ca/hac/
