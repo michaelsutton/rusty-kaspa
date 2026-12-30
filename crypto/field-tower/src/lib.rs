@@ -10,7 +10,11 @@ use alloc::{vec, vec::Vec};
 #[cfg(feature = "residues")]
 mod coefficients;
 #[cfg(feature = "residues")]
+mod reduce;
+#[cfg(feature = "residues")]
 mod residues;
+#[cfg(feature = "residues")]
+pub use reduce::{Gate, InputMode, Reduction};
 #[cfg(feature = "residues")]
 pub use residues::{BACKEND_BYTE_WIDTHS, DefineError, ResidueTower};
 

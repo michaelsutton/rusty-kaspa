@@ -1,7 +1,7 @@
 //! Towers over ordinary residues, using the smallest supported integer that holds the modulus.
 
 use crate::{
-    FieldOp, Tower, TowerError,
+    FieldOp, Reduction, Tower, TowerError,
     coefficients::{self, Residues},
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -57,6 +57,23 @@ macro_rules! sizes {
             pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TowerError> {
                 match &mut self.0 {
                     $(Inner::$size(t) => t.apply(op, a, b),)+
+                }
+            }
+
+            /// Returns the encoded width of a tower level. Level zero is the base ring.
+            pub fn width_at_level(&self, level: u8) -> Option<usize> {
+                match &self.0 {
+                    $(Inner::$size(t) => t.width_at_level(level),)+
+                }
+            }
+
+            /// Reduces each row from its seed, returning the encoded final states in row order.
+            /// Every supplied element must be canonical, including unused or masked elements.
+            /// The optional mask uses one bit per column, least significant first, with zero
+            /// padding. An empty mask enables every column.
+            pub fn reduce(&mut self, plan: &Reduction<'_>, seeds: &[u8], a: &[u8], b: &[u8], mask: &[u8]) -> Result<Vec<u8>, TowerError> {
+                match &mut self.0 {
+                    $(Inner::$size(t) => t.reduce(plan, seeds, a, b, mask),)+
                 }
             }
         }
