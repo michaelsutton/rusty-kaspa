@@ -472,6 +472,10 @@ impl Parts {
 }
 
 pub fn build(pf: &Proof, debug: bool) -> Parts {
+    build_with_horner(pf, debug, false)
+}
+
+fn build_with_horner(pf: &Proof, debug: bool, reduce_horner: bool) -> Parts {
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -1152,7 +1156,9 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     }
     exps.remove(&0);
     let pw = |e: usize| format!("oqc^{e}");
-    let emit_query = |g: &mut G, k: usize, qb: usize| {
+    let mut reductions = 0;
+    let mut reduced_samples = 0;
+    let mut emit_query = |g: &mut G, k: usize, qb: usize| {
         g.read(c_pos + 4 * k, 4);
         g.name("q");
         g.data(&ept(gen_pt(log_n + 1)));
@@ -1196,14 +1202,41 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.data(&eq_(ZERO));
         g.name("cur");
         for (gi, samples) in group_samples.iter().enumerate() {
-            let &(mut e, off) = samples.last().unwrap();
+            let (&(mut e, off), mut remaining) = samples.split_last().unwrap();
             g.read(qb + off, 4);
-            for &(next, off) in samples.iter().rev().skip(1) {
-                g.pick(&pw(e - next));
-                g.f(OpFieldMul);
-                g.read(qb + off, 4);
-                g.f(OpFieldAdd);
-                e = next;
+            while let Some((&(next, off), rest)) = remaining.split_last() {
+                let gap = e - next;
+                // The first multiply can take the four-byte seed directly.
+                let span = if reduce_horner && g.top().width == 16 {
+                    1 + remaining
+                        .windows(2)
+                        .rev()
+                        .take_while(|pair| pair[1].0 - pair[0].0 == gap && pair[1].1 == pair[0].1 + 4)
+                        .count()
+                } else {
+                    1
+                };
+                g.pick(&pw(gap));
+                if span >= 3 {
+                    let start = remaining.len() - span;
+                    let (first_exp, first_off) = remaining[start];
+                    let [lo, hi] = u16::try_from(span).unwrap().to_le_bytes();
+                    g.read(qb + first_off, 4 * span);
+                    g.num(0); // Empty mask.
+                    // One reverse row: QM31 state times scalar QM31 A, plus a packed M31 sample from B.
+                    g.data(&[1, 0, lo, hi, 2, 2, 0, 0x22, 2, 0, 1, 0, 3, 2]);
+                    g.op(OpFieldReduce, 5, Some(16));
+                    reductions += 1;
+                    reduced_samples += span;
+                    e = first_exp;
+                    remaining = &remaining[..start];
+                } else {
+                    g.f(OpFieldMul);
+                    g.read(qb + off, 4);
+                    g.f(OpFieldAdd);
+                    e = next;
+                    remaining = rest;
+                }
             }
             if e != 0 {
                 g.pick(&pw(e));
@@ -1423,6 +1456,15 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             Built { redeem: g.s, payload, checks: g.checks }
         })
         .collect();
+    if reduce_horner {
+        // A custom proof may have no contiguous, constant-gap spans long enough to reduce.
+        if custom_proof_path().is_none() {
+            assert!(reductions > 0, "no DEEP Horner spans used OpFieldReduce");
+        }
+        if !debug {
+            println!("DEEP Horner: {reductions} OpFieldReduce calls over {reduced_samples} samples");
+        }
+    }
 
     let qb0 = ctx.len();
     let fri_sibling = ql.fri_witness[1] + 16 * (((queries[0] >> steps[0]) & ((1 << steps[1]) - 1)) ^ 1);
@@ -1912,8 +1954,12 @@ fn explain(checks: &[String], e: &TxScriptError) -> String {
     }
 }
 
+fn custom_proof_path() -> Option<String> {
+    std::env::var("STWO_PROOF_JSON").ok().filter(|p| !p.is_empty())
+}
+
 pub fn load_proof() -> Proof {
-    let json = match std::env::var("STWO_PROOF_JSON").ok().filter(|p| !p.is_empty()) {
+    let json = match custom_proof_path() {
         Some(path) => std::fs::read_to_string(path).unwrap(),
         None => include_str!("../test-data/stwo/recursion_proof_b1_q70.json").to_string(),
     };
@@ -1922,6 +1968,15 @@ pub fn load_proof() -> Proof {
 
 #[test]
 fn stwo_cairo_proof_verifies_across_parallel_transactions() {
+    replay(build);
+}
+
+#[test]
+fn stwo_cairo_proof_verifies_with_field_reduce() {
+    replay(|pf, debug| build_with_horner(pf, debug, true));
+}
+
+fn replay(build: impl Fn(&Proof, bool) -> Parts) {
     let pf = load_proof();
 
     let dbg = build(&pf, true);
