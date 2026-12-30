@@ -1448,6 +1448,13 @@
     "OpFieldMul widens an M31 scalar to QM31"
   ],
   [
+    "2 0x02 0x0304 0 0 0x0b 0x010002000000000c000001",
+    "0x01 0x11 0 FIELD_DEFINE FIELD_REDUCE 9 EQUAL",
+    "",
+    "OK",
+    "OpFieldReduce adds both matrix columns to the seed modulo 17"
+  ],
+  [
     "0x04 0xffffff7f 0x04 0x01000000",
     "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD",
     "",
@@ -4868,7 +4875,8 @@
     "1",
     "IF 0xe6 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "FIELD_REDUCE is enabled after PQ activation"
   ],
   [
     "1",

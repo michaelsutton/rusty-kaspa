@@ -6,7 +6,7 @@ mod wots_c;
 pub use sphincs_plus::SphincsPlusParameterSet;
 
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
-use crate::field::{Field, FieldOp};
+use crate::field::{Field, FieldOp, reduce};
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
@@ -1720,7 +1720,13 @@ opcode_list! {
         Ok(())
     }
 
-    opcode OpUnknown230<0xe6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldReduce<0xe6, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        reduce::execute(vm)
+    }
+
     opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1898,7 +1904,7 @@ mod test {
             opcodes::OpFieldMul::empty().expect("Should accept empty"),
             opcodes::OpMerkleFold::empty().expect("Should accept empty"),
             opcodes::OpFieldDefine::empty().expect("Should accept empty"),
-            opcodes::OpUnknown230::empty().expect("Should accept empty"),
+            opcodes::OpFieldReduce::empty().expect("Should accept empty"),
             opcodes::OpUnknown231::empty().expect("Should accept empty"),
             opcodes::OpUnknown232::empty().expect("Should accept empty"),
             opcodes::OpUnknown233::empty().expect("Should accept empty"),

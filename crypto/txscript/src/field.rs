@@ -4,6 +4,8 @@
 // [FIPS197 n]: NIST FIPS 197 (2023 update), section or equation n. https://doi.org/10.6028/NIST.FIPS.197-upd1
 // Code references are formatted as `owner/repo@commit path:lines`.
 
+pub(crate) mod reduce;
+
 use crate::TxScriptError;
 pub use kaspa_field_tower::FieldOp;
 use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError};
