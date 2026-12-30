@@ -1448,6 +1448,20 @@
     "OpFieldMul widens an M31 scalar to QM31"
   ],
   [
+    "0 0x02 0x0304 0 0 0x0b 0x010002000000004c000001",
+    "0x01 0x11 0 FIELD_DEFINE FIELD_REDUCE 7 EQUAL",
+    "",
+    "OK",
+    "OpFieldReduce starts at zero when the plan says so"
+  ],
+  [
+    "0 0x02 0x0304 0 0 0x0b 0x010002000000000c000001",
+    "0x01 0x11 0 FIELD_DEFINE FIELD_REDUCE",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldReduce rejects empty seeds that the plan does not ask for"
+  ],
+  [
     "2 0x02 0x0304 0 0 0x0b 0x010002000000000c000001",
     "0x01 0x11 0 FIELD_DEFINE FIELD_REDUCE 9 EQUAL",
     "",

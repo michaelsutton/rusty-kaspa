@@ -18,6 +18,7 @@ const B_SCALAR: u8 = 0x08;
 const B_ABSENT: u8 = 0x0c;
 const MASKED: u8 = 0x10;
 const REVERSE: u8 = 0x20;
+const ZERO_SEEDS: u8 = 0x40;
 const BASE_FIELD: (&[u8], &[u8]) = (&[251], &[]);
 const M31: u32 = (1 << 31) - 1;
 
@@ -121,7 +122,8 @@ fn rejects_malformed_plans() {
         ("zero rows", plan(0, 2, [0; 3], B_ABSENT, &[add])),
         ("zero columns", plan(1, 0, [0; 3], B_ABSENT, &[add])),
         ("too many cells", plan(256, 256, [0; 3], B_ABSENT, &[add])),
-        ("reserved flags", plan(1, 2, [0; 3], B_ABSENT | 0x40, &[add])),
+        ("reserved flags", plan(1, 2, [0; 3], B_ABSENT | 0x80, &[add])),
+        ("seeds with a zero start", plan(1, 2, [0; 3], B_ABSENT | ZERO_SEEDS, &[add])),
         ("no gates", plan(1, 2, [0; 3], B_ABSENT, &[])),
         ("too many gates", plan(1, 2, [0; 3], B_ABSENT, &[add; 17])),
         ("partial gate", partial_gate),
@@ -152,8 +154,9 @@ fn validates_input_lengths_and_canonical_values_even_when_masked() {
     let unmasked = plan(1, 2, [0; 3], B_ABSENT, &[[ADD, 0, 1]]);
     assert_result(script(Some(BASE_FIELD), [&[1], &[2, 3], &[], &[1], &masked]), &[3]);
 
-    let cases: [(&str, [&[u8]; 5]); 8] = [
+    let cases: [(&str, [&[u8]; 5]); 9] = [
         ("seed length", [&[1, 0], &[2, 3], &[], &[1], &masked]),
+        ("missing seeds", [&[], &[2, 3], &[], &[1], &masked]),
         ("matrix length", [&[1], &[2], &[], &[1], &masked]),
         ("absent input length", [&[1], &[2, 3], &[1], &[1], &masked]),
         ("noncanonical masked-out matrix cell", [&[1], &[2, 251], &[], &[1], &masked]),
@@ -175,8 +178,8 @@ fn charges_the_same_budget_for_every_mask() {
     let all = script(Some(BASE_FIELD), [&[1], &[2, 3, 4], &[], &[7], &plan]).drain();
     let (result, used) = run(&all, true, u64::MAX);
     assert_eq!(result, Ok(()));
-    // Definition, plan setup and bytes, five operand bytes, three base multiplications, then one output byte.
-    let prepaid = 6_000 + 100 + 11 + 5 + 3 * 1_827;
+    // Definition, plan setup and bytes, five coefficients, three gate starts, cells and products, then one output byte.
+    let prepaid = 6_000 + 4_500 + 11 + 5 * 55 + 3 * (150 + 30 + 26);
     assert_eq!(used, prepaid + 1);
 
     // With too little budget, precharging must fail before decoding the noncanonical element.
@@ -194,5 +197,57 @@ fn charges_the_same_budget_for_every_mask() {
             Err(TxScriptError::ExceededCommittedScriptUnits { used, limit: used - 1 }),
             "mask {mask:#x}"
         );
+    }
+}
+
+#[test]
+fn long_plans_match_separate_reductions() {
+    let columns = 40u16;
+    let value = |i: u32| (i + 1).wrapping_mul(0x9e37_79b9) % M31;
+    let element = |i: u32| m31_bytes(&[value(4 * i), value(4 * i + 1), value(4 * i + 2), value(4 * i + 3)]);
+    let matrix: Vec<Vec<u8>> = (0..columns.into()).map(element).collect();
+    let (scalar, seed) = (element(1_000), element(2_000));
+    // The last plan is not linear in the state.
+    let sum = [[MUL, 1, 2], [ADD, 0, 3]];
+    let horner = [[MUL, 0, 2], [ADD, 3, 1]];
+    let difference = [[ADD, 1, 2], [MUL, 3, 1], [SUB, 0, 4]];
+    let general = [
+        [MUL, 0, 1],
+        [ADD, 3, 2],
+        [MUL, 0, 2],
+        [SUB, 5, 1],
+        [MUL, 4, 6],
+        [ADD, 7, 0],
+        [ADD, 8, 4],
+        [SUB, 8, 6],
+        [MUL, 9, 10],
+        [MUL, 1, 4],
+        [MUL, 2, 6],
+        [SUB, 12, 13],
+        [ADD, 11, 14],
+    ];
+    for gates in [&sum[..], &horner, &difference, &general] {
+        for flags in [B_SCALAR, B_SCALAR | REVERSE] {
+            let long = plan(1, columns, [2; 3], flags, gates);
+            let short = plan(1, 1, [2; 3], flags, gates);
+            let mut order: Vec<_> = matrix.iter().collect();
+            if flags & REVERSE != 0 {
+                order.reverse();
+            }
+            let mut expected = ScriptBuilder::new();
+            expected.add_data(&M31.to_le_bytes()).unwrap().add_data(&qm31_levels()).unwrap().add_op(OpFieldDefine).unwrap();
+            expected.add_data(&seed).unwrap();
+            for column in order {
+                for input in [&column[..], &scalar, &[], &short] {
+                    expected.add_data(input).unwrap();
+                }
+                expected.add_op(OpFieldReduce).unwrap();
+            }
+            for input in [&seed[..], &matrix.concat(), &scalar, &[], &long] {
+                expected.add_data(input).unwrap();
+            }
+            let script = expected.add_op(OpFieldReduce).unwrap().add_op(OpEqual).unwrap().drain();
+            assert_eq!(run(&script, true, u64::MAX).0, Ok(()), "{gates:?} {flags:#x}");
+        }
     }
 }

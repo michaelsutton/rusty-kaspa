@@ -10,4 +10,5 @@ roots = [
   "TowerLaws", "TowerModel", "TowerNormalForm", "TowerOperators", "TowerProduct",
   "TowerQuotient", "TowerRecurrence", "TowerReduction", "TowerRemainder",
   "TowerShape", "TowerShortcuts", "TowerSparse", "TowerSubtraction", "TowerSpec", "TowerTheorems", "TowerUnique",
+  "DeferredSums", "LinearReduction", "ReductionPrice", "ScriptVerdict", "TowerSums",
 ]

@@ -8,7 +8,7 @@ pub(crate) mod reduce;
 
 use crate::TxScriptError;
 pub use kaspa_field_tower::FieldOp;
-use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError};
+use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ReduceCounts, Reduction, ResidueTower, TowerError};
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
@@ -27,8 +27,19 @@ const MUL_CALL_UNITS: u64 = 1_020;
 const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
 const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
 
+// Prices of a coefficient, a summed product, a reduced sum, a reduced product and an added coefficient.
+const REDUCE_LIMB_UNITS: [[u64; 3]; 5] = [[30, 4, 2], [30, 8, 6], [30, 120, 6], [59, 81, 13], [0, 10, 0]];
+// One limb: moduli of up to 4 bytes, and of 5 to 8 bytes.
+const REDUCE_SHORT_UNITS: [u64; 5] = [24, 7, 200, 26, 10];
+const REDUCE_WORD_UNITS: [u64; 5] = [24, 10, 300, 45, 10];
+// Residues of 1 to 3 and 5 to 7 bytes need a slower copy.
+const REDUCE_PARTIAL_WORD_COEFFICIENT_UNITS: u64 = 55;
+const REDUCE_START_UNITS: u64 = 150;
+const REDUCE_CELL_UNITS: u64 = 30;
+
 pub struct Field {
     math: ResidueTower,
+    width: usize,
     limbs: u64,
 }
 
@@ -56,7 +67,7 @@ impl Field {
             }
             DefineError::Tower(error) => field_error(error),
         })?;
-        Ok(Self { math, limbs: pricing_limbs(p.len()) })
+        Ok(Self { math, width: p.len(), limbs: pricing_limbs(p.len()) })
     }
 
     /// Applies the given operation to the field elements `a` and `b`.
@@ -68,6 +79,31 @@ impl Field {
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
         let (degree, products) = self.math.operation_counts(op, width).map_err(field_error)?;
         Ok(operation_units(op, self.limbs, degree, products))
+    }
+
+    /// The lower price of the two schedules, and whether it defers.
+    fn reduce_plan_units(&self, plan: &Reduction<'_>, zero_seeds: bool) -> (u64, bool) {
+        let units = |defer| self.math.reduce_counts(plan, zero_seeds, defer).map_or(u64::MAX, |counts| self.reduce_units(counts));
+        let (by_gates, deferred) = (units(false), units(true));
+        (by_gates.min(deferred), deferred < by_gates)
+    }
+
+    fn reduce_units(&self, counts: ReduceCounts) -> u64 {
+        let mut prices = match self.limbs {
+            1 if self.width <= 4 => REDUCE_SHORT_UNITS.map(u128::from),
+            1 => REDUCE_WORD_UNITS.map(u128::from),
+            limbs => REDUCE_LIMB_UNITS.map(|numbers| price(numbers, limbs)),
+        };
+        if self.limbs == 1 && !matches!(self.width, 4 | 8) {
+            prices[0] = REDUCE_PARTIAL_WORD_COEFFICIENT_UNITS.into();
+        }
+        let ReduceCounts { coefficients, products, sums, reduced_products, starts, cells, added } = counts;
+        let fixed = starts.saturating_mul(REDUCE_START_UNITS.into()).saturating_add(cells.saturating_mul(REDUCE_CELL_UNITS.into()));
+        let units = [coefficients, products, sums, reduced_products, added]
+            .into_iter()
+            .zip(prices)
+            .fold(fixed, |units, (count, price)| units.saturating_add(count.saturating_mul(price)));
+        u64::try_from(units).unwrap_or(u64::MAX)
     }
 
     /// Computes the definition charge from the encoded lengths before validation.

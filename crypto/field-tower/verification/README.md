@@ -13,19 +13,24 @@ Txscript enables the crate’s `residues` feature. [Txscript caller](../../txscr
 | Arithmetic | Addition, subtraction and multiplication at equal or mixed levels, including optimized branches, termination, indexing and scratch bounds | [Generic API](aeneas/PublicTheorems.lean) |
 | Coefficients to bytes | Low-first canonical encoding, exact result width and both round trips on complete coefficients | [Codec](aeneas/CodecTheorems.lean) |
 | Production API | Exact result or error for arbitrary byte slices, tower reuse after success or failure, and scheduled operation counts | [Production API](aeneas/ResidueTheorems.lean) |
+| Reductions | `OpFieldReduce` with deferred reductions has the result of one gate at a time, for every plan, input and mask | [Schedule](LinearReduction.lean), [coefficients](DeferredSums.lean) |
+| Price of a reduction | Lower than the separate gates apart from the call price, and never less than the work under a mask | [Prices](ReductionPrice.lean) |
+| Scripts that use reductions | The same verdict for every script and witness | [Verdict](ScriptVerdict.lean) |
 | Independent Anneal check | `reduction_index` with overflow checks disabled. The separate multiply-accumulate check remains open | [Specification](index/Spec.lean), [diagnostic](#inspect-the-open-anneal-multiplication-goals) |
 
 ## Reading guide
 
 1. Start with [TowerSpec.lean](TowerSpec.lean) and [TowerTheorems.lean](TowerTheorems.lean) for the mathematical operations and their guarantees.
 2. Read [PublicSpec.lean](aeneas/PublicSpec.lean) and [PublicTheorems.lean](aeneas/PublicTheorems.lean) for the generic byte API, including mixed-level operations and error cases.
-3. Read [ResidueSpec.lean](aeneas/ResidueSpec.lean) and [ResidueTheorems.lean](aeneas/ResidueTheorems.lean) for the production API. The first statement covers `ResidueTower::define` followed by `ResidueTower::apply`.
+3. Read `deferred_eq_byGates`, `reduce_correct`, `charge_le_separate`, `deferred_work_le` and `engine_verdict` for the reductions.
+4. Read [ResidueSpec.lean](aeneas/ResidueSpec.lean) and [ResidueTheorems.lean](aeneas/ResidueTheorems.lean) for the production API. The first statement covers `ResidueTower::define` followed by `ResidueTower::apply`.
 
 ## Remaining assumptions and scope
 
 - Moduli of 1 to 8 bytes use the verified native `u64` backend. For 9 to 512 bytes, verification covers the Rust adapters and assumes the [external `ruint` contracts](aeneas/README.md#external-ruint-contracts).
 - The results rely on the pinned [Charon and Aeneas translation](aeneas/README.md#reproduce) and its runtime models. Physical memory and stack availability are outside the model.
-- Verification ends at `ResidueTower`. Txscript error mapping, script-unit pricing and whole-VM resource accounting are outside its scope.
+- The proofs about reductions cover the algorithm in [linear.rs](../src/linear.rs), not an extraction of the Rust code. [vectors/run.sh](vectors/run.sh) replays the code's results and prices in Lean, and [original/compare.sh](original/compare.sh) compares it with the gate loop of commit 0524437.
+- Except for the counts and prices of reductions, verification ends at `ResidueTower`. Txscript error mapping, script-unit pricing and whole-VM resource accounting are outside its scope.
 
 ## Reproduce the results
 
@@ -35,6 +40,13 @@ Run the standalone mathematics with Lean 4.36.0 from the repository root.
 
 ```sh
 (cd crypto/field-tower/verification && lake build)
+```
+
+Check the reductions of the Rust code against the Lean definitions and against the original gate loop.
+
+```sh
+crypto/field-tower/verification/vectors/run.sh
+crypto/field-tower/verification/original/compare.sh
 ```
 
 Run the pinned Aeneas replay on x86-64 Linux. It extracts the tower, the production residue API and its adapters. The replay compiles the Lean proofs and audits theorem dependencies against the allowed Lean axioms. [Setup and replay instructions](aeneas/README.md#reproduce)

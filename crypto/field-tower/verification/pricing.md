@@ -44,3 +44,27 @@ Linux x86-64, Intel Core Ultra 9 285, Rust 1.95.0, pinned to one performance cor
 
 - Isolated calls check 16 deterministic fixtures per case against `BigUint` before timing. Definition includes teardown. Arithmetic includes operand decoding, allocation and result encoding. The charge is looked up outside the timed loop. Extra cases use a high byte of 1 immediately above each transition.
 - Each VM case runs one deterministic script repeatedly with a fresh engine. It defines the field once, pushes the initial element, then repeats a push and multiplication up to 2,048 times within a 45 million unit test budget. When a single operation with setup costs more, the benchmark runs it once with a higher limit and reports the full charge. Each script must consume exactly the predicted units. The sweep uses degrees 1 through 16 in powers of two, plus degree 32 for moduli up to 65 bytes and degree 64 for moduli up to 33 bytes.
+
+## OpFieldReduce
+
+A reduction pays 4,500 units, one for each byte of its plan, and the steps in [`ReduceCounts`](../src/linear.rs). The engine prices one gate at a time and, if the plan is linear in its state, deferred reductions. It charges the lower price and runs that schedule.
+
+| Step | Up to 4 bytes | 5 to 8 bytes | L limbs |
+| --- | ---: | ---: | --- |
+| Coefficient | 24 | 24 | 30 + 4L + 2L² |
+| Product added to a sum | 7 | 10 | 30 + 8L + 6L² |
+| Sum reduced | 200 | 300 | 30 + 120L + 6L² |
+| Product reduced | 26 | 45 | 59 + 81L + 13L² |
+| Coefficient added | 10 | 10 | 10L |
+| Start of a gate on up to 256 cells | 150 | 150 | 150 |
+| Gate in one cell | 30 | 30 | 30 |
+
+Moduli of 1 to 3 or 5 to 7 bytes pay 55 for a coefficient. [ReductionPrice.lean](ReductionPrice.lean) proves that a plan that reads its inputs is cheaper than the separate opcodes from six gates on, and that a mask cannot raise the work above the charge.
+
+[reduce_pricing.rs](../../txscript/tests/reduce_pricing.rs) measured 1,458 cases on a shared Intel Xeon at 2.6 GHz. The lowest margin over Schnorr was 1.92× and 3 cases were below 2×. A busier run reached 1.48× and 30 cases, so please repeat this on the reference machine.
+
+| STWO replay | Transactions | Compute mass | Transient mass |
+| --- | ---: | ---: | ---: |
+| 70 queries, blowup 2, earlier prices | 17 | 5,800,457 | 5,547,548 |
+| The same scripts at these prices | 17 | 3,635,357 | 5,547,548 |
+| 15 queries, blowup 2^7, with a separate `OpGather` | 1 | 476,043 | 870,292 |
