@@ -471,11 +471,19 @@ impl Parts {
     }
 }
 
-pub fn build(pf: &Proof, debug: bool) -> Parts {
-    build_with_horner(pf, debug, false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Scalar,
+    Horner,
+    Point, // DEEP Horner plus a masked product for each query point.
 }
 
-fn build_with_horner(pf: &Proof, debug: bool, reduce_horner: bool) -> Parts {
+pub fn build(pf: &Proof, debug: bool) -> Parts {
+    build_mode(pf, debug, Mode::Scalar)
+}
+
+fn build_mode(pf: &Proof, debug: bool, mode: Mode) -> Parts {
+    let reduce_horner = mode != Mode::Scalar;
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -1161,16 +1169,21 @@ fn build_with_horner(pf: &Proof, debug: bool, reduce_horner: bool) -> Parts {
     let mut emit_query = |g: &mut G, k: usize, qb: usize| {
         g.read(c_pos + 4 * k, 4);
         g.name("q");
-        g.data(&ept(gen_pt(log_n + 1)));
-        g.name("P");
-        for i in 1..log_n {
-            g.bit("q", i);
-            g.iff(|g| {
-                g.take("P");
-                g.data(&ept(gen_pt(i)));
-                g.f(OpFieldMul);
-                g.name("P");
-            });
+        if mode == Mode::Point {
+            emit_query_point_product(g, log_n);
+            g.name("P");
+        } else {
+            g.data(&ept(gen_pt(log_n + 1)));
+            g.name("P");
+            for i in 1..log_n {
+                g.bit("q", i);
+                g.iff(|g| {
+                    g.take("P");
+                    g.data(&ept(gen_pt(i)));
+                    g.f(OpFieldMul);
+                    g.name("P");
+                });
+            }
         }
         g.bit("q", 0);
         g.iff(|g| conj_top(g, "P"));
@@ -1445,6 +1458,10 @@ fn build_with_horner(pf: &Proof, debug: bool, reduce_horner: bool) -> Parts {
                     g.name(&format!("{v}{gi}"));
                 }
             }
+            if mode == Mode::Point && log_n > 1 {
+                g.data(&(1..log_n).flat_map(|i| ept(gen_pt(i))).collect::<Vec<_>>());
+                g.name("bitprod bases");
+            }
             let mut payload = ctx.clone();
             for k in batch.clone() {
                 let qb = payload.len();
@@ -1483,6 +1500,34 @@ fn build_with_horner(pf: &Proof, debug: bool, reduce_horner: bool) -> Parts {
         ("DEEP inverse", (1, qb0 + ql.deep)),
     ]);
     Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
+}
+
+fn emit_query_point_product(g: &mut G, log_n: u32) {
+    g.data(&ept(gen_pt(log_n + 1)));
+    let columns = log_n - 1;
+    if columns == 0 {
+        return;
+    }
+
+    g.pick("bitprod bases");
+    g.num(0); // Absent B operand.
+
+    // The transcript bounds q to log_n bits. Ignore bit 0 for the product,
+    // and pad before slicing so ScriptNum sign bytes cannot change the mask width.
+    g.pick("q");
+    g.num(2);
+    g.op(OpDiv, 2, Some(0));
+    g.num(4);
+    g.op(OpNum2Bin, 2, Some(4));
+    let mask_width = columns.div_ceil(8) as usize;
+    if mask_width != 4 {
+        g.substr(0, mask_width);
+    }
+
+    // One masked row of CM31 state times vector A, using registers 0 and 1.
+    let [lo, hi] = u16::try_from(columns).unwrap().to_le_bytes();
+    g.data(&[1, 0, lo, hi, 1, 1, 0, 0x1d, 2, 0, 1]);
+    g.op(OpFieldReduce, 5, Some(8));
 }
 
 fn conj_top(g: &mut G, n: &str) {
@@ -1973,7 +2018,12 @@ fn stwo_cairo_proof_verifies_across_parallel_transactions() {
 
 #[test]
 fn stwo_cairo_proof_verifies_with_field_reduce() {
-    replay(|pf, debug| build_with_horner(pf, debug, true));
+    replay(|pf, debug| build_mode(pf, debug, Mode::Horner));
+}
+
+#[test]
+fn stwo_cairo_proof_verifies_with_query_point_bit_product() {
+    replay(|pf, debug| build_mode(pf, debug, Mode::Point));
 }
 
 fn replay(build: impl Fn(&Proof, bool) -> Parts) {
@@ -2097,4 +2147,104 @@ fn replay(build: impl Fn(&Proof, bool) -> Parts) {
     }
     println!("query script: {} bytes for {WIDTH} queries", b.queries[0].redeem.len());
     println!("join script: {} bytes, receipt script: {} bytes", b.join.len(), b.accepted.len());
+}
+
+#[test]
+#[ignore = "run explicitly in release mode for timings"]
+fn benchmark_stwo_bitproduct() {
+    use std::time::{Duration, Instant};
+
+    const WARMUP: usize = 3;
+    const SAMPLES: usize = 32;
+    let modes = [Mode::Horner, Mode::Point];
+    let pf = load_proof();
+    let built = modes.map(|mode| build_mode(&pf, false, mode));
+    let [horner, point] = &built;
+    assert_eq!(horner.batches, point.batches);
+    assert_eq!(horner.n_parts(), point.n_parts());
+    assert!(horner.setup.redeem == point.setup.redeem, "setup redeem scripts differ");
+    for k in 0..horner.n_parts() {
+        assert!(horner.part(k).payload == point.part(k).payload, "part {k} payloads differ");
+    }
+
+    println!(
+        "{} queries in {} transactions, {WARMUP} warmups and {SAMPLES} samples per mode",
+        pf.c("n_queries"),
+        horner.queries.len()
+    );
+    let workloads: Vec<_> = modes
+        .into_iter()
+        .zip(&built)
+        .map(|(mode, parts)| {
+            let mut ledger = Ledger::default();
+            let (start, _) = ledger.start(parts, 1);
+            let txs: Vec<_> = (0..parts.n_parts())
+                .map(|k| {
+                    let part = parts.part(k);
+                    part_tx(&start, k, &part.redeem, &part.payload, &[&parts.join])
+                })
+                .collect();
+            let mut report_ledger = ledger.clone();
+            let masses: Vec<_> = txs
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(k, tx)| report_ledger.accept(tx, &[]).unwrap_or_else(|e| panic!("{mode:?} part {k}: {e}")).1)
+                .collect();
+            let report = |name, range: Range<usize>| {
+                let group = &masses[range.clone()];
+                println!(
+                    "{mode:?} {name}: redeem {} bytes, tx {} bytes, compute mass {}, transient mass {}",
+                    range.map(|k| parts.part(k).redeem.len()).sum::<usize>(),
+                    group.iter().map(|m| m.bytes).sum::<u64>(),
+                    group.iter().map(|m| m.compute).sum::<u64>(),
+                    group.iter().map(|m| m.transient).sum::<u64>(),
+                );
+            };
+            report("setup", 0..1);
+            report("all queries", 1..txs.len());
+            report("setup + queries", 0..txs.len());
+            println!("{mode:?} max query compute mass: {}", masses[1..].iter().map(|m| m.compute).max().unwrap_or_default());
+            (ledger, txs)
+        })
+        .collect();
+
+    let mut samples = modes.map(|_| [[Duration::ZERO; SAMPLES]; 3]);
+    for round in 0..WARMUP + SAMPLES {
+        // Alternate which mode runs first to balance timing positions.
+        for offset in 0..modes.len() {
+            let i = (round + offset) % modes.len();
+            let (ledger, txs) = &workloads[i];
+            let mut ledger = ledger.clone();
+            let mut txs = txs.clone().into_iter();
+            let mut accept = |k, tx| {
+                let start = Instant::now();
+                let result = ledger.accept(tx, &[]);
+                let elapsed = start.elapsed();
+                result.unwrap_or_else(|e| panic!("{:?} part {k}: {e}", modes[i]));
+                elapsed
+            };
+            let setup = accept(0, txs.next().unwrap());
+            let queries = txs.enumerate().map(|(q, tx)| accept(q + 1, tx)).sum::<Duration>();
+            if round >= WARMUP {
+                for (series, elapsed) in samples[i].iter_mut().zip([setup, queries, setup + queries]) {
+                    series[round - WARMUP] = elapsed;
+                }
+            }
+        }
+    }
+
+    let median_ms = |mut samples: [Duration; SAMPLES]| {
+        samples.sort_unstable();
+        let median = (samples[SAMPLES / 2 - 1] + samples[SAMPLES / 2]) / 2;
+        median.as_secs_f64() * 1000.0
+    };
+    for (mode, [setup, queries, total]) in modes.into_iter().zip(samples) {
+        println!(
+            "{mode:?} median serial Ledger.accept: setup {:.3} ms, all queries {:.3} ms, setup + queries {:.3} ms",
+            median_ms(setup),
+            median_ms(queries),
+            median_ms(total),
+        );
+    }
 }
