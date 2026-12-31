@@ -92,8 +92,8 @@ macro_rules! sizes {
                 }
             }
 
-            /// Counts the work of a valid plan. `masked` tells whether there is a mask, whatever its value. None if the plan cannot
-            /// be deferred.
+            /// Counts the work. `masked` tells whether there is a mask, whatever its value. None if the plan is invalid or
+            /// cannot be deferred.
             pub fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool, defer: bool) -> Option<ReduceCounts> {
                 match &self.0 {
                     $(Inner::$size(t) => t.reduce_counts(plan, zero_seeds, masked, defer),)+

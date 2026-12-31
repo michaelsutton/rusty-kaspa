@@ -24,11 +24,11 @@ mod word;
 #[cfg(feature = "residues")]
 pub use linear::ReduceCounts;
 #[cfg(feature = "residues")]
-pub use reduce::{Gate, InputMode, Reduction};
+pub use reduce::{Gate, InputMode, Operand, Reduction};
 #[cfg(feature = "residues")]
 pub use residues::{BACKEND_BYTE_WIDTHS, DefineError, ResidueTower};
 #[cfg(feature = "residues")]
-use sums::SumBase;
+pub use sums::{Kernel, SumBase};
 
 // Reference tags:
 // [HAC n]: "Handbook of Applied Cryptography", item or section n. https://cacr.uwaterloo.ca/hac/

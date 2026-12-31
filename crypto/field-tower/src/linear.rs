@@ -217,9 +217,12 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         Some(Linear { factor, terms, needed, levels: Self::register_levels(plan) })
     }
 
-    /// Counts the work of a valid plan. `masked` tells whether there is a mask, whatever its value. None if the plan cannot be
+    /// Counts the work. `masked` tells whether there is a mask, whatever its value. None if the plan is invalid or cannot be
     /// deferred.
-    pub(super) fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool, defer: bool) -> Option<ReduceCounts> {
+    pub fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool, defer: bool) -> Option<ReduceCounts> {
+        if plan.result_level().is_none() || plan.levels.iter().any(|level| usize::from(*level) > self.levels.len()) {
+            return None;
+        }
         let (m, n) = (u64::from(plan.rows), u64::from(plan.cols));
         let cells = m * n;
         let degree = |level: usize| self.degree_at(level) as u64;

@@ -84,7 +84,8 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
     --start-from crate::Tower::operation_counts --start-from crate::coefficients \
     --start-from crate::residues::ResidueTower::define --start-from crate::residues::ResidueTower::apply \
     --start-from crate::residues::ResidueTower::operation_counts --start-from crate::word::Word::recognize \
-    --start-from crate::word::Word::apply --start-from crate::word::Word::sum --opaque ruint \
+    --start-from crate::word::Word::apply --start-from crate::word::Word::sum \
+    --start-from crate::reduce::Reduction::result_level --opaque ruint \
     --dest-file "$output_dir/field_tower.llbc" \
     -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target "$target" -C overflow-checks=yes --cfg 'feature="residues"' \
@@ -144,6 +145,7 @@ require_definition "$model_dir/Funs.lean" 'coefficients.ResiduesU64.Insts.Field_
 for method in recognize apply sum; do
     require_definition "$model_dir/Funs.lean" "word.Word.$method"
 done
+require_definition "$model_dir/Funs.lean" 'reduce.Reduction.result_level'
 
 rm -- "$model_dir/TypesExternal_Template.lean" "$model_dir/FunsExternal_Template.lean"
 cp -- "$script_dir/FieldTower/TypesExternal.lean" "$script_dir/FieldTower/FunsExternal.lean" "$model_dir/"

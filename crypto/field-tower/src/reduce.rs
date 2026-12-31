@@ -4,6 +4,8 @@ use alloc::{vec, vec::Vec};
 const MAX_GATES: usize = 16;
 const INPUT_REGISTERS: usize = 3;
 const MAX_REGISTERS: usize = INPUT_REGISTERS + MAX_GATES;
+/// Above every level.
+const UNAVAILABLE: u16 = 256;
 
 /// Cells per gate, to stay in the cache.
 pub(super) const CHUNK: usize = 256;
@@ -53,6 +55,41 @@ pub struct Reduction<'a> {
     pub gates: &'a [Gate],
 }
 
+impl Reduction<'_> {
+    /// The level of the last register. None if there are no gates or too many, or if a gate reads a register that is not
+    /// available. The result must have the level of the seeds. Two levels can have the same width in a packed encoding.
+    pub fn result_level(&self) -> Option<u8> {
+        if self.gates.is_empty() || self.gates.len() > MAX_GATES {
+            return None;
+        }
+        let [seeds, a, b] = self.levels;
+        let mut levels = [UNAVAILABLE; MAX_REGISTERS];
+        levels[0] = u16::from(seeds);
+        if !matches!(self.modes[0], InputMode::Absent) {
+            levels[1] = u16::from(a);
+        }
+        if !matches!(self.modes[1], InputMode::Absent) {
+            levels[2] = u16::from(b);
+        }
+        last_level(self.gates, levels)
+    }
+}
+
+/// `levels` starts with those of the inputs. Each gate writes the higher level of its operands.
+fn last_level(gates: &[Gate], mut levels: [u16; MAX_REGISTERS]) -> Option<u8> {
+    for i in 0..gates.len() {
+        let (lhs, rhs) = (gates[i].lhs as usize, gates[i].rhs as usize);
+        if lhs >= INPUT_REGISTERS + i || rhs >= INPUT_REGISTERS + i {
+            return None;
+        }
+        if levels[lhs] == UNAVAILABLE || levels[rhs] == UNAVAILABLE {
+            return None;
+        }
+        levels[INPUT_REGISTERS + i] = levels[lhs].max(levels[rhs]);
+    }
+    Some(levels[INPUT_REGISTERS + gates.len() - 1] as u8)
+}
+
 struct Input<'a> {
     bytes: &'a [u8],
     width: usize,
@@ -60,12 +97,13 @@ struct Input<'a> {
 }
 
 impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
-    pub(super) fn width_at_level(&self, level: u8) -> Option<usize> {
+    /// Returns the encoded width of a level. Level zero is the base ring of this tower.
+    pub fn width_at_level(&self, level: u8) -> Option<usize> {
         if level == 0 { Some(self.width) } else { self.index.get(usize::from(level) - 1).map(|index| index.width) }
     }
 
-    /// Empty seeds are zeros. `defer` does not change the result.
-    pub(super) fn reduce(
+    /// See [`crate::ResidueTower::reduce`]. Elements have the width and the encoding of the base.
+    pub fn reduce(
         &mut self,
         plan: &Reduction<'_>,
         seeds: &[u8],

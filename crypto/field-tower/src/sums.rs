@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use ruint::Uint;
 
+/// A base ring for [`crate::Reduction`]. The reductions only see its elements, so a backend chooses its own width and
+/// encoding, such as packed bits for a binary field.
 pub trait SumBase: Base {
     /// Must hold 2^64 products of canonical coefficients.
     type Sum: Clone;

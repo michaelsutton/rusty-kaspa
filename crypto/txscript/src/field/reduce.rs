@@ -1,6 +1,7 @@
 //! OpFieldReduce consumes `seeds A B mask plan` and pushes one packed result per row in a single stack item.
 //! Each row starts at its own seed and folds columns of A and B in the active field tower.
 //! Plan bytes: rows:u16le, columns:u16le, seed/A/B levels:u8 each, flags:u8, then 1..=16 triples.
+//! Level 0 is the ring of integers modulo p and level t is the t-th level of the definition, whatever the width of its elements.
 //! Flags select A (bits 0..1) and B (2..3) as matrix, shared vector, scalar or absent (0..3).
 //! Bit 4 enables a shared LSB-first column mask. Bit 5 reverses traversal, keeping original bit indices.
 //! Bit 6 starts every row at zero and requires empty seeds.
@@ -15,7 +16,6 @@ use kaspa_consensus_core::{hashing::sighash::SigHashReusedValues, mass::ScriptUn
 use kaspa_field_tower::{Gate, InputMode, Reduction};
 
 const MAX_GATES: usize = 16;
-const REGISTER_COUNT: usize = 3 + MAX_GATES;
 // Decoding the plan, plus one script unit per encoded byte. The field sets the rest of the price.
 const PLAN_BASE_UNITS: u64 = 100;
 
@@ -96,7 +96,6 @@ fn reduction_units(field: &Field, plan: &Reduction<'_>, lengths: [usize; 3], mas
         return Err(invalid_plan("expected 1 to 65535 cells"));
     };
 
-    // The defined field levels have distinct, strictly increasing widths. An unset register is unavailable.
     let width_at_level = |level| field.math.width_at_level(level).ok_or_else(|| invalid_plan("undefined field level"));
     let [seed_level, a_level, b_level] = plan.levels;
     let [seed_len, a_len, b_len] = lengths;
@@ -104,9 +103,7 @@ fn reduction_units(field: &Field, plan: &Reduction<'_>, lengths: [usize; 3], mas
     if seed_len != 0 && seed_width.checked_mul(rows) != Some(seed_len) {
         return Err(invalid_plan("seed length does not match the shape and field level"));
     }
-    let mut widths = [None; REGISTER_COUNT];
-    widths[0] = Some(seed_width);
-    for (index, (mode, level, len)) in [(plan.modes[0], a_level, a_len), (plan.modes[1], b_level, b_len)].into_iter().enumerate() {
+    for (mode, level, len) in [(plan.modes[0], a_level, a_len), (plan.modes[1], b_level, b_len)] {
         let elements = match mode {
             InputMode::Matrix => cells,
             InputMode::Vector => cols,
@@ -118,20 +115,13 @@ fn reduction_units(field: &Field, plan: &Reduction<'_>, lengths: [usize; 3], mas
                 continue;
             }
         };
-        let width = width_at_level(level)?;
-        if width.checked_mul(elements) != Some(len) {
+        if width_at_level(level)?.checked_mul(elements) != Some(len) {
             return Err(invalid_plan("input length does not match the shape and field level"));
         }
-        widths[index + 1] = Some(width);
     }
 
-    for (index, gate) in plan.gates.iter().enumerate() {
-        let width = |register: u8| {
-            widths.get(usize::from(register)).copied().flatten().ok_or_else(|| invalid_plan("gate refers to an unavailable register"))
-        };
-        widths[index + 3] = Some(width(gate.lhs)?.max(width(gate.rhs)?));
-    }
-    if widths[plan.gates.len() + 2] != Some(seed_width) {
+    let result_level = plan.result_level().ok_or_else(|| invalid_plan("gate refers to an unavailable register"))?;
+    if result_level != seed_level {
         return Err(invalid_plan("final gate level does not match the seed level"));
     }
 

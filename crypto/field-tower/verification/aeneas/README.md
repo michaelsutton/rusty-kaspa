@@ -11,6 +11,7 @@ The [production API](../../src/residues.rs) accepts minimally encoded little-end
 | Operands | Check both widths before decoding either operand. Reject noncanonical coefficients | [Operand specification](ApplySpec.lean) |
 | Arithmetic | Add, subtract and multiply at equal or mixed levels, including scalar, quadratic and recursive branches. Check termination, indexing and buffer bounds | [Generic statements](PublicTheorems.lean) |
 | 31-bit kernels | Select the modulus and the tower, and multiply, add, subtract and sum products of canonical operands with the coefficients of the generic tower. The output has exactly the length of the result. Check wrapping, indexing and buffer bounds | [Kernel statements](KernelRefinement.lean) |
+| Level check | Return the level of the last register of a plan, or none if a gate reads an unavailable one | [Level check](LevelCheck.lean) |
 | Encoding | Return the exact canonical bytes at the larger operand width. Preserve both round trips for full-width coefficients | [Codec statements](CodecTheorems.lean) |
 | Reuse and counts | Preserve a usable tower after success or error. Return the degree and scheduled product count for a valid width or `InvalidOperandWidth` | [Production statements](ResidueTheorems.lean) |
 
