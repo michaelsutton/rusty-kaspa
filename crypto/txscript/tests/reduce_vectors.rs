@@ -7,6 +7,7 @@ use kaspa_txscript::{TxScriptEngine, caches::Cache, opcodes::codes::*, script_bu
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::fmt::Write;
 
+/// The first modulus has a kernel.
 const MODULI: [u32; 2] = [(1 << 31) - 1, u32::MAX - 4];
 
 fn bytes(values: &[u32]) -> Vec<u8> {

@@ -1,4 +1,4 @@
-use crate::{Base, FieldOp, SumBase, Tower, TowerError};
+use crate::{Base, FieldOp, SumBase, Tower, TowerError, sums::Kernel};
 use alloc::{vec, vec::Vec};
 
 const MAX_GATES: usize = 16;
@@ -60,13 +60,12 @@ struct Input<'a> {
 }
 
 impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
-    /// Returns the encoded width of a level. Level zero is the base ring of this tower.
-    pub fn width_at_level(&self, level: u8) -> Option<usize> {
+    pub(super) fn width_at_level(&self, level: u8) -> Option<usize> {
         if level == 0 { Some(self.width) } else { self.index.get(usize::from(level) - 1).map(|index| index.width) }
     }
 
-    /// See [`crate::ResidueTower::reduce`]. Elements have the width and the encoding of the base.
-    pub fn reduce(
+    /// Empty seeds are zeros. `defer` does not change the result.
+    pub(super) fn reduce(
         &mut self,
         plan: &Reduction<'_>,
         seeds: &[u8],
@@ -137,6 +136,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
             return self.reduce_linear(plan, &linear, seeds, [a, b], mask);
         }
 
+        let kernel = self.base.kernel(&self.levels);
         // The states of all rows, both inputs, and one block of cells for each gate.
         let most = rows.min(CHUNK);
         let mut places = [0; MAX_REGISTERS + 1];
@@ -196,7 +196,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                         Operand { elements: &before[place..], stride, degree: degrees[register], level: levels[register] }
                     };
                     let (x, y) = (view(gate.lhs), view(gate.rhs));
-                    self.apply_gate(gate.op, count, x, y, &mut out[..count * degrees[dest]]);
+                    self.apply_gate(kernel.as_ref(), gate.op, count, x, y, &mut out[..count * degrees[dest]]);
                 }
                 let (states, results) = cells.split_at_mut(places[last]);
                 states[start * degrees[0]..(start + count) * degrees[0]].clone_from_slice(&results[..count * degrees[0]]);
@@ -207,7 +207,18 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         Ok(out)
     }
 
-    pub(super) fn apply_gate(&mut self, op: FieldOp, count: usize, x: Operand<'_, E>, y: Operand<'_, E>, out: &mut [E]) {
+    pub(super) fn apply_gate(
+        &mut self,
+        kernel: Option<&B::Kernel>,
+        op: FieldOp,
+        count: usize,
+        x: Operand<'_, E>,
+        y: Operand<'_, E>,
+        out: &mut [E],
+    ) {
+        if let Some(kernel) = kernel {
+            return kernel.apply(op, count, x, y, out);
+        }
         let Self { base, levels, scratch, .. } = self;
         apply_cells(base, op, count, x, y, out, |level, short, wide, out| Self::mul(base, levels, level, short, wide, out, scratch));
     }

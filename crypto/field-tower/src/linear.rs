@@ -6,6 +6,7 @@ use super::{
     Base, FieldOp, InputMode, MAX_DEGREE, Reduction, SumBase, Terms, Tower, TowerError,
     reduce::{CHUNK, Operand},
     reduction_index,
+    sums::Kernel,
 };
 use alloc::{vec, vec::Vec};
 
@@ -40,6 +41,8 @@ pub struct ReduceCounts {
     pub cells: u64,
     /// Coefficients added or subtracted one at a time.
     pub added: u64,
+    /// Whether kernels do the work, which have their own prices.
+    pub kernel: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -137,16 +140,22 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         if self.base.decode_all(bytes, out) { Ok(()) } else { Err(TowerError::NonCanonicalElement) }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_kernel(&self) -> bool {
+        self.base.kernel(&self.levels).is_some()
+    }
+
     fn degree_at(&self, level: usize) -> usize {
         if level == 0 { 1 } else { self.index[level - 1].degree }
     }
 
     /// The length of an unreduced product at each level, the base products that reduce it, and those of a reduced product.
-    fn product_counts(&self) -> [[u64; 3]; MAX_LEVELS + 1] {
+    /// Kernels take the same time if a relation is zero.
+    fn product_counts(&self, kernel: bool) -> [[u64; 3]; MAX_LEVELS + 1] {
         let mut counts = [[1, 0, 1]; MAX_LEVELS + 1];
         for (i, (k, terms)) in self.levels.iter().enumerate() {
             let [span, reductions, products] = counts[i];
-            let (k, terms) = (*k as u64, terms.len() as u64);
+            let (k, terms) = (*k as u64, terms.len().max(usize::from(kernel)) as u64);
             let rows = 2 * k - 1;
             counts[i + 1] = [rows * span, rows * reductions + (k - 1) * terms * products, (k * k + (k - 1) * terms) * products];
         }
@@ -224,12 +233,14 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                 }
         };
         let [state, a, b] = plan.levels;
-        let product_counts = self.product_counts();
+        let kernel = self.base.kernel(&self.levels).is_some();
+        let product_counts = self.product_counts(kernel);
         let products_at = |level: usize| product_counts[level][2];
         let mixed_products = |a: usize, b: usize| products_at(a.min(b)) * (degree(a.max(b)) / degree(a.min(b)));
         let results = m * degree(state.into());
         let mut counts = ReduceCounts {
             coefficients: size(plan.modes[0], a) + size(plan.modes[1], b) + if zero_seeds { results } else { 2 * results },
+            kernel,
             ..Default::default()
         };
         let linear = if defer { Some(self.linear(plan)?) } else { None };
@@ -268,7 +279,9 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
             }
         }
 
+        // Kernels reduce the sum of each term in each block.
         let sum = |counts: &mut ReduceCounts, times: u64, a: usize, b: usize, new_sum: bool| {
+            let (times, new_sum) = if kernel { (blocks, true) } else { (times, new_sum) };
             counts.starts += blocks;
             counts.products += cells * degree(a) * degree(b);
             if new_sum {
@@ -350,6 +363,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                 *result = vec![self.base.zero(); step.min(columns) * degrees[register]];
             }
         }
+        let kernel = self.base.kernel(&self.levels);
         let one = [self.base.one()];
         let mut groups: Vec<Group<B::Sum>> = Vec::new();
         let mut group_of = |negative, [a, b]: [usize; 2]| {
@@ -364,6 +378,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         };
         let tail_level = linear.tail_level();
         let term_groups: Vec<usize> = match (linear.factor, tail_level) {
+            _ if kernel.is_some() => vec![],
             (None, _) => linear.terms.iter().map(|term| group_of(term.negative, linear.term_levels(term))).collect(),
             (Some(factor), Some(tail)) => vec![group_of(false, [linear.levels[factor], tail])],
             (Some(_), None) => vec![],
@@ -381,7 +396,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                     if linear.needed[register] {
                         let mut out = core::mem::take(&mut cells.results[register]);
                         let [x, y] = [gate.lhs, gate.rhs].map(|register| cells.view(linear, register.into(), row, start));
-                        self.apply_gate(gate.op, count, x, y, &mut out[..count * degrees[register]]);
+                        self.apply_gate(kernel.as_ref(), gate.op, count, x, y, &mut out[..count * degrees[register]]);
                         cells.results[register] = out;
                     }
                 }
@@ -397,12 +412,25 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                             if i + 1 == step {
                                 out.clone_from_slice(x);
                             } else {
-                                Self::mul(base, levels, linear.levels[factor], x, previous, out, scratch);
+                                match &kernel {
+                                    Some(kernel) => {
+                                        let level = linear.levels[factor];
+                                        let [x, y] = [x, &*previous].map(|elements| Operand { elements, stride: 0, degree, level });
+                                        kernel.apply(FieldOp::Mul, 1, x, y, out);
+                                    }
+                                    None => Self::mul(base, levels, linear.levels[factor], x, previous, out, scratch),
+                                }
                             }
                         }
                     }
                     let (power, weights) = powers[(step - count) * degree..].split_at(degree);
-                    Self::mul(base, levels, linear.levels[factor], power, state, &mut result[..state_degree], scratch);
+                    if let Some(kernel) = &kernel {
+                        let x = Operand { elements: power, stride: 0, degree, level: linear.levels[factor] };
+                        let y = Operand { elements: &*state, stride: 0, degree: state_degree, level: linear.levels[0] };
+                        kernel.apply(FieldOp::Mul, 1, x, y, &mut result[..state_degree]);
+                    } else {
+                        Self::mul(base, levels, linear.levels[factor], power, state, &mut result[..state_degree], scratch);
+                    }
                     state.clone_from_slice(&result[..state_degree]);
                     if let Some(level) = tail_level {
                         let values = if linear.has_plain_tail() {
@@ -412,9 +440,13 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                             Operand { elements: &tail, stride: tail_degree, degree: tail_degree, level }
                         };
                         let weights = Operand { elements: weights, stride: degree, degree, level: linear.levels[factor] };
-                        let group = &mut groups[0];
-                        group.add(base, count, weights, values);
-                        Self::finish(base, levels, group, state, result, scratch);
+                        if let Some(kernel) = &kernel {
+                            add_kernel_sum(base, kernel, false, count, weights, values, result, state);
+                        } else {
+                            let group = &mut groups[0];
+                            group.add(base, count, weights, values);
+                            Self::finish(base, levels, group, state, result, scratch);
+                        }
                     }
                 } else {
                     for (i, term) in linear.terms.iter().enumerate() {
@@ -422,12 +454,15 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                             cells.view(linear, register, row, start)
                         });
                         let lhs = cells.view(linear, term.lhs, row, start);
-                        groups[term_groups[i]].add(base, count, lhs, rhs);
+                        match &kernel {
+                            Some(kernel) => add_kernel_sum(base, kernel, term.negative, count, lhs, rhs, result, state),
+                            None => groups[term_groups[i]].add(base, count, lhs, rhs),
+                        }
                     }
                 }
                 (start, end) = (end, (end + step).min(columns));
             }
-            if linear.factor.is_none() {
+            if linear.factor.is_none() && kernel.is_none() {
                 let Self { base, levels, result, scratch, .. } = &mut *self;
                 groups.iter_mut().for_each(|group| Self::finish(base, levels, group, state, result, scratch));
             }
@@ -506,6 +541,24 @@ fn select<E: Clone>(elements: &[E], degree: usize, columns: usize, order: &[usiz
         }
     }
     selected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_kernel_sum<B: SumBase>(
+    base: &B,
+    kernel: &B::Kernel,
+    negative: bool,
+    count: usize,
+    x: Operand<'_, B::E>,
+    y: Operand<'_, B::E>,
+    result: &mut [B::E],
+    state: &mut [B::E],
+) {
+    let sum = &mut result[..x.degree.max(y.degree)];
+    kernel.sum(count, x, y, sum);
+    for (state, value) in state.iter_mut().zip(sum) {
+        *state = if negative { base.sub(state, value) } else { base.add(state, value) };
+    }
 }
 
 impl Linear {
@@ -598,7 +651,7 @@ impl<S: Clone> Group<S> {
 mod tests {
     use crate::{Base, FieldOp::*, Gate, InputMode, Reduction, ResidueTower, SumBase, Tower, coefficients::Residues};
     use alloc::{rc::Rc, vec, vec::Vec};
-    use core::cell::Cell;
+    use core::{cell::Cell, convert::Infallible};
     use std::println;
 
     struct Rng(u64);
@@ -681,6 +734,7 @@ mod tests {
 
     impl SumBase for Counting {
         type Sum = <Residues<u64> as SumBase>::Sum;
+        type Kernel = Infallible;
         fn one(&self) -> u64 {
             1
         }

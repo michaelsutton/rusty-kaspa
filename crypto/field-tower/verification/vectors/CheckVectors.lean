@@ -2,7 +2,7 @@ import ScriptVerdict
 
 /-!
 Checks results of the Rust code against the Lean definitions, and its charges against the bounds of the price theorems. The
-moduli are 2^31 - 1 and 2^32 - 5. Run `run.sh`.
+moduli are 2^31 - 1, which has a kernel, and 2^32 - 5, which has none. Run `run.sh`.
 -/
 
 open TowerSpec LinearReduction ReductionPrice
@@ -112,7 +112,7 @@ def check (size : Size) (c : Case p) : Except String Bool := do
       let deferred := List.zipWith (deferred c.gates e step (step - 1) c.columns) c.seeds rows
       if deferred.map Subtype.val ≠ expected.map Subtype.val then throw "the deferred results differ"
   -- The charge of the engine is within the bound that the price theorems use.
-  let bound := charge (c.shape.byGates size) none (8 + 3 * c.gates.length)
+  let bound := charge size (c.shape.byGates size) none (8 + 3 * c.gates.length)
   if c.units > bound then throw s!"{c.units} units are more than {bound}"
   let separate := earlierCallPrice + 8 + 3 * c.gates.length + c.shape.separately size
   if 6 ≤ c.rows * c.columns * c.gates.length ∧ c.units ≥ separate then throw s!"{c.units} units are not less than {separate}"
@@ -123,7 +123,7 @@ def main (args : List String) : IO UInt32 := do
   let mut linear := 0
   for (line, i) in lines.zipIdx do
     let result := match (line.splitOn "|").map numbers with
-      | [2147483647] :: fields => (parse (p := 2147483647) fields).map (check ⟨.bytes4, true, true⟩)
+      | [2147483647] :: fields => (parse (p := 2147483647) fields).map (check .kernel)
       | [4294967291] :: fields => (parse (p := 4294967291) fields).map (check ⟨.bytes4, true, true⟩)
       | _ => none
     match result with

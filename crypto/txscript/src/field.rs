@@ -32,10 +32,12 @@ const REDUCE_LIMB_UNITS: [[u64; 3]; 5] = [[30, 4, 2], [30, 8, 6], [30, 120, 6], 
 // One limb: moduli of up to 4 bytes, and of 5 to 8 bytes.
 const REDUCE_SHORT_UNITS: [u64; 5] = [24, 9, 200, 29, 10];
 const REDUCE_WORD_UNITS: [u64; 5] = [24, 10, 300, 45, 10];
+// The towers with kernels, for moduli between 2^24 and 2^31.
+const REDUCE_KERNEL_UNITS: [u64; 5] = [6, 6, 60, 6, 5];
 // Added for each coefficient if the modulus does not fill its backend, which needs a slower copy.
 const REDUCE_PARTIAL_WIDTH_UNITS: u64 = 31;
-// The call, the start of a gate or a sum, and one cell.
-const REDUCE_FIXED_UNITS: [u64; 3] = [4_400, 150, 30];
+// The call, the start of a gate or a sum, and one cell, without and with kernels.
+const REDUCE_FIXED_UNITS: [[u64; 3]; 2] = [[4_400, 150, 30], [1_900, 200, 15]];
 
 pub struct Field {
     math: ResidueTower,
@@ -90,8 +92,9 @@ impl Field {
     }
 
     fn reduce_units(&self, counts: ReduceCounts) -> u64 {
-        let ReduceCounts { coefficients, products, sums, reduced_products, starts, cells, added } = counts;
+        let ReduceCounts { coefficients, products, sums, reduced_products, starts, cells, added, kernel } = counts;
         let mut prices = match self.limbs {
+            _ if kernel => REDUCE_KERNEL_UNITS,
             1 if self.width <= 4 => REDUCE_SHORT_UNITS,
             1 => REDUCE_WORD_UNITS,
             limbs => REDUCE_LIMB_UNITS.map(|[constant, linear, square]| constant + (linear + square * limbs) * limbs),
@@ -100,10 +103,10 @@ impl Field {
             prices[0] += REDUCE_PARTIAL_WIDTH_UNITS;
         }
         // Only a quadratic first level is multiplied without recursion. With more limbs, the products take most of the time.
-        if self.limbs == 1 && self.math.width_at_level(1).is_some_and(|width| width != 2 * self.width) {
+        if !kernel && self.limbs == 1 && self.math.width_at_level(1).is_some_and(|width| width != 2 * self.width) {
             prices[3] *= 2;
         }
-        let [call, start, cell] = REDUCE_FIXED_UNITS;
+        let [call, start, cell] = REDUCE_FIXED_UNITS[usize::from(kernel)];
         let fixed = call.saturating_add(starts.saturating_mul(start)).saturating_add(cells.saturating_mul(cell));
         [coefficients, products, sums, reduced_products, added]
             .into_iter()
@@ -420,6 +423,7 @@ mod tests {
             let x: Vec<u8> = pairs.iter().flat_map(|(a, _)| enc(a)).collect();
             let y: Vec<u8> = pairs.iter().flat_map(|(_, b)| enc(b)).collect();
             let plan = Reduction { rows: 1, cols, levels: [1; 3], modes: [InputMode::Matrix; 2], reverse: false, gates: &gates };
+            assert!(f.math.reduce_counts(&plan, true, false, false).unwrap().kernel);
             for defer in [false, true] {
                 assert_eq!(f.math.reduce(&plan, &[], &x, &y, &[], defer).unwrap(), enc(&sum));
             }

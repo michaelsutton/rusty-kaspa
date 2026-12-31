@@ -43,7 +43,7 @@ const SHAPES: [Shape; 8] = [
     ),
 ];
 
-/// Degrees of the levels.
+/// Degrees of the levels. The last six have kernels for 4-byte moduli, as does the base field.
 const SPLITS: [&[usize]; 10] = [&[2; 4], &[3, 3], &[5, 5], &[2, 8], &[2], &[3], &[4], &[2, 2], &[3, 2], &[2, 3]];
 
 const MASKED: u8 = 0x10;

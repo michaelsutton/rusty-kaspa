@@ -28,7 +28,7 @@ trap 'rm -rf -- "$build_dir"' EXIT
 for module in TowerSpec TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerQuotient TowerEncoding \
     TowerConvolution TowerRemainder TowerReduction TowerElements TowerSubtraction TowerProduct TowerShortcuts TowerNormalForm \
     TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique TowerExamples TowerTheorems TowerAdditionalTheorems \
-    TowerSums LinearReduction DeferredSums MixedLevels ReductionPrice ScriptVerdict; do
+    TowerSums LinearReduction DeferredSums ReductionPrice ScriptVerdict WordKernel KernelTower MixedLevels; do
     LEAN_PATH="$build_dir" "$lean_cmd" -DwarningAsError=true -o "$build_dir/$module.olean" "$module.lean"
 done
 printf '%s\n' 'Verified the Lean tower laws and specification.'

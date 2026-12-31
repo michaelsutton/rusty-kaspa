@@ -1,12 +1,15 @@
 //! Sums of products that are reduced once.
 
-use crate::{Base, coefficients::Residues};
+use crate::{Base, FieldOp, Terms, coefficients::Residues, reduce::Operand, word::Word};
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use ruint::Uint;
 
 pub trait SumBase: Base {
     /// Must hold 2^64 products of canonical coefficients.
     type Sum: Clone;
+    /// `Infallible` if there is none.
+    type Kernel: Kernel<Self::E>;
 
     /// The multiplicative identity.
     fn one(&self) -> Self::E;
@@ -15,6 +18,11 @@ pub trait SumBase: Base {
     fn sum_add_mul(&self, sum: &mut Self::Sum, a: &Self::E, b: &Self::E);
     /// Returns the sum of the products as a canonical coefficient, which is zero after [`Self::sum_zero`].
     fn sum_reduce(&self, sum: &Self::Sum) -> Self::E;
+
+    /// Faster arithmetic for this tower, if there is any. The price depends on whether there is.
+    fn kernel(&self, _levels: &[(usize, Terms<Self::E>)]) -> Option<Self::Kernel> {
+        None
+    }
 
     /// Appends the encoding of every value.
     fn encode_all(&self, values: &[Self::E], out: &mut Vec<u8>) {
@@ -27,6 +35,33 @@ pub trait SumBase: Base {
     }
 }
 
+/// Arithmetic of one tower on many cells at a time.
+pub trait Kernel<E> {
+    fn apply(&self, op: FieldOp, count: usize, x: Operand<'_, E>, y: Operand<'_, E>, out: &mut [E]);
+    /// Writes the sum of the products of `count` cells.
+    fn sum(&self, count: usize, x: Operand<'_, E>, y: Operand<'_, E>, out: &mut [E]);
+}
+
+impl<E> Kernel<E> for Infallible {
+    fn apply(&self, _: FieldOp, _: usize, _: Operand<'_, E>, _: Operand<'_, E>, _: &mut [E]) {
+        match *self {}
+    }
+
+    fn sum(&self, _: usize, _: Operand<'_, E>, _: Operand<'_, E>, _: &mut [E]) {
+        match *self {}
+    }
+}
+
+impl Kernel<u64> for Word {
+    fn apply(&self, op: FieldOp, count: usize, x: Operand<'_, u64>, y: Operand<'_, u64>, out: &mut [u64]) {
+        self.apply(op, count, x, y, out);
+    }
+
+    fn sum(&self, count: usize, x: Operand<'_, u64>, y: Operand<'_, u64>, out: &mut [u64]) {
+        self.sum(count, x, y, out);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct WideSum {
     low: u128,
@@ -35,6 +70,11 @@ pub struct WideSum {
 
 impl SumBase for Residues<u64> {
     type Sum = WideSum;
+    type Kernel = Word;
+
+    fn kernel(&self, levels: &[(usize, Terms<u64>)]) -> Option<Word> {
+        if self.width() == 4 { Word::recognize(self.modulus, levels) } else { None }
+    }
 
     fn encode_all(&self, values: &[u64], out: &mut Vec<u8>) {
         if self.width() == 4 {
@@ -88,6 +128,7 @@ macro_rules! wide_sums {
     ($($bits:literal, $limbs:literal => $sum_bits:literal, $sum_limbs:literal;)+) => {$(
         impl SumBase for Residues<Uint<$bits, $limbs>> {
             type Sum = [u64; $sum_limbs];
+            type Kernel = Infallible;
 
             fn one(&self) -> Self::E {
                 Uint::from(1u64)

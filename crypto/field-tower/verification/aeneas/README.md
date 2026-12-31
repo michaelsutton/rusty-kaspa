@@ -10,6 +10,7 @@ The [production API](../../src/residues.rs) accepts minimally encoded little-end
 | Descriptor | Check degrees, the cumulative cap of 256 and byte lengths. Preserve coefficient order and the original indices of nonzero terms | [Descriptor statements](DescriptorTheorems.lean) |
 | Operands | Check both widths before decoding either operand. Reject noncanonical coefficients | [Operand specification](ApplySpec.lean) |
 | Arithmetic | Add, subtract and multiply at equal or mixed levels, including scalar, quadratic and recursive branches. Check termination, indexing and buffer bounds | [Generic statements](PublicTheorems.lean) |
+| 31-bit kernels | Select the modulus and the tower, and multiply, add, subtract and sum products of canonical operands with the coefficients of the generic tower. The output has exactly the length of the result. Check wrapping, indexing and buffer bounds | [Kernel statements](KernelRefinement.lean) |
 | Encoding | Return the exact canonical bytes at the larger operand width. Preserve both round trips for full-width coefficients | [Codec statements](CodecTheorems.lean) |
 | Reuse and counts | Preserve a usable tower after success or error. Return the degree and scheduled product count for a valid width or `InvalidOperandWidth` | [Production statements](ResidueTheorems.lean) |
 
@@ -33,7 +34,7 @@ The native `u64` backend covers moduli of 1 to 8 bytes without calling `ruint`. 
 
 ## Scope
 
-Verification ends at `ResidueTower`. [Txscript](../../../txscript/src/field.rs) handles script error mapping, [pricing](../pricing.md) and metering separately. The results rely on Lean, Charon, Aeneas and their runtime models. Physical memory and stack availability are outside those models.
+Verification ends at `ResidueTower` and at the [kernels](../../src/word.rs). The loops of `OpFieldReduce` around them are covered by the [algorithm](../LinearReduction.lean) and by tests. [Txscript](../../../txscript/src/field.rs) handles script error mapping, [pricing](../pricing.md) and metering separately. The results rely on Lean, Charon, Aeneas and their runtime models. Physical memory and stack availability are outside those models.
 
 ## Reproduce
 
@@ -48,7 +49,7 @@ Setup installs the pinned Aeneas release and bundled Charon, Rust nightly 2026-1
 
 Set `AENEAS_HOME` before both commands to use a different cache. The default is `$XDG_CACHE_HOME/kaspa-field-tower/aeneas-6aaefc2`, with `$HOME/.cache` as the fallback cache root. The tools use a private `RUSTUP_HOME`. The independent Anneal runner uses Lean 4.35.0. [Anneal reproduction](../README.md#reproduce-the-results)
 
-Extraction checks the `ruint` 1.20.0 and `ruint-macro` 1.2.1 archive digests against the workspace lockfile pins. It recompiles these artifacts with defaults disabled and `alloc` enabled for `ruint`. Charon reads the current field-tower source with `residues`, overflow checks and target `x86_64-unknown-linux-gnu`. It keeps the external `ruint` bodies opaque. Aeneas emits the Lean types and methods with `-loops-to-rec -all-computable -split-files`. The script supplies the reviewed external model files for the signatures used in the translation. [Archive pins and checks](ruint-archives.sh), [extraction script](extract.sh)
+Extraction checks the `ruint` 1.20.0 and `ruint-macro` 1.2.1 archive digests against the workspace lockfile pins. It recompiles these artifacts with defaults disabled and `alloc` enabled for `ruint`. Charon reads the current field-tower source with `residues`, overflow checks and target `x86_64-unknown-linux-gnu`. It keeps the external `ruint` bodies opaque. The Lean library has no model for two methods of the `Step` trait, which the loops do not call. Any other warning stops the extraction. Aeneas emits the Lean types and methods with `-loops-to-rec -all-computable -split-files`. The script supplies the reviewed external model files for the signatures used in the translation. [Archive pins and checks](ruint-archives.sh), [extraction script](extract.sh)
 
 Give extraction a new directory to inspect its generated outputs.
 

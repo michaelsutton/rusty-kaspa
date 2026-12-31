@@ -79,6 +79,13 @@ macro_rules! sizes {
             }
 
             #[cfg(test)]
+            pub(crate) fn has_kernel(&self) -> bool {
+                match &self.0 {
+                    $(Inner::$size(t) => t.has_kernel(),)+
+                }
+            }
+
+            #[cfg(test)]
             pub(crate) fn deferred(&self, plan: &Reduction<'_>) -> Option<bool> {
                 match &self.0 {
                     $(Inner::$size(t) => t.linear(plan).map(|linear| linear.has_factor()),)+
