@@ -18,6 +18,7 @@ const B_SCALAR: u8 = 0x08;
 const B_ABSENT: u8 = 0x0c;
 const MASKED: u8 = 0x10;
 const REVERSE: u8 = 0x20;
+const ZERO_SEEDS: u8 = 0x40;
 const BASE_FIELD: (&[u8], &[u8]) = (&[251], &[]);
 const M31: u32 = (1 << 31) - 1;
 
@@ -121,7 +122,8 @@ fn rejects_malformed_plans() {
         ("zero rows", plan(0, 2, [0; 3], B_ABSENT, &[add])),
         ("zero columns", plan(1, 0, [0; 3], B_ABSENT, &[add])),
         ("too many cells", plan(256, 256, [0; 3], B_ABSENT, &[add])),
-        ("reserved flags", plan(1, 2, [0; 3], B_ABSENT | 0x40, &[add])),
+        ("reserved flags", plan(1, 2, [0; 3], B_ABSENT | 0x80, &[add])),
+        ("seeds with a zero start", plan(1, 2, [0; 3], B_ABSENT | ZERO_SEEDS, &[add])),
         ("no gates", plan(1, 2, [0; 3], B_ABSENT, &[])),
         ("too many gates", plan(1, 2, [0; 3], B_ABSENT, &[add; 17])),
         ("partial gate", partial_gate),
@@ -152,8 +154,9 @@ fn validates_input_lengths_and_canonical_values_even_when_masked() {
     let unmasked = plan(1, 2, [0; 3], B_ABSENT, &[[ADD, 0, 1]]);
     assert_result(script(Some(BASE_FIELD), [&[1], &[2, 3], &[], &[1], &masked]), &[3]);
 
-    let cases: [(&str, [&[u8]; 5]); 8] = [
+    let cases: [(&str, [&[u8]; 5]); 9] = [
         ("seed length", [&[1, 0], &[2, 3], &[], &[1], &masked]),
+        ("missing seeds", [&[], &[2, 3], &[], &[1], &masked]),
         ("matrix length", [&[1], &[2], &[], &[1], &masked]),
         ("absent input length", [&[1], &[2, 3], &[1], &[1], &masked]),
         ("noncanonical masked-out matrix cell", [&[1], &[2, 251], &[], &[1], &masked]),
@@ -175,8 +178,8 @@ fn charges_the_same_budget_for_every_mask() {
     let all = script(Some(BASE_FIELD), [&[1], &[2, 3, 4], &[], &[7], &plan]).drain();
     let (result, used) = run(&all, true, u64::MAX);
     assert_eq!(result, Ok(()));
-    // Definition, plan setup and bytes, five operand bytes, three base multiplications, then one output byte.
-    let prepaid = 6_000 + 100 + 11 + 5 + 3 * 1_827;
+    // Definition, plan setup and bytes, five coefficients, three gate starts, cells and products, then one output byte.
+    let prepaid = 6_000 + 4_500 + 11 + 5 * 55 + 3 * (150 + 30 + 29);
     assert_eq!(used, prepaid + 1);
 
     // With too little budget, precharging must fail before decoding the noncanonical element.
@@ -196,3 +199,125 @@ fn charges_the_same_budget_for_every_mask() {
         );
     }
 }
+
+#[test]
+fn long_plans_match_separate_reductions() {
+    let columns = 40u16;
+    let value = |i: u32| (i + 1).wrapping_mul(0x9e37_79b9) % M31;
+    let element = |i: u32| m31_bytes(&[value(4 * i), value(4 * i + 1), value(4 * i + 2), value(4 * i + 3)]);
+    let matrix: Vec<Vec<u8>> = (0..columns.into()).map(element).collect();
+    let (scalar, seed) = (element(1_000), element(2_000));
+    // The last plan is not linear in the state.
+    let sum = [[MUL, 1, 2], [ADD, 0, 3]];
+    let horner = [[MUL, 0, 2], [ADD, 3, 1]];
+    let difference = [[ADD, 1, 2], [MUL, 3, 1], [SUB, 0, 4]];
+    let general = [
+        [MUL, 0, 1],
+        [ADD, 3, 2],
+        [MUL, 0, 2],
+        [SUB, 5, 1],
+        [MUL, 4, 6],
+        [ADD, 7, 0],
+        [ADD, 8, 4],
+        [SUB, 8, 6],
+        [MUL, 9, 10],
+        [MUL, 1, 4],
+        [MUL, 2, 6],
+        [SUB, 12, 13],
+        [ADD, 11, 14],
+    ];
+    for gates in [&sum[..], &horner, &difference, &general] {
+        for flags in [B_SCALAR, B_SCALAR | REVERSE] {
+            let long = plan(1, columns, [2; 3], flags, gates);
+            let short = plan(1, 1, [2; 3], flags, gates);
+            let mut order: Vec<_> = matrix.iter().collect();
+            if flags & REVERSE != 0 {
+                order.reverse();
+            }
+            let mut expected = ScriptBuilder::new();
+            expected.add_data(&M31.to_le_bytes()).unwrap().add_data(&qm31_levels()).unwrap().add_op(OpFieldDefine).unwrap();
+            expected.add_data(&seed).unwrap();
+            for column in order {
+                for input in [&column[..], &scalar, &[], &short] {
+                    expected.add_data(input).unwrap();
+                }
+                expected.add_op(OpFieldReduce).unwrap();
+            }
+            for input in [&seed[..], &matrix.concat(), &scalar, &[], &long] {
+                expected.add_data(input).unwrap();
+            }
+            let script = expected.add_op(OpFieldReduce).unwrap().add_op(OpEqual).unwrap().drain();
+            assert_eq!(run(&script, true, u64::MAX).0, Ok(()), "{gates:?} {flags:#x}");
+        }
+    }
+}
+
+/// The exact charge of each kind of modulus, plan and schedule. A change of any of them is a consensus change.
+#[test]
+fn prices_are_fixed() {
+    let modulus = |width: usize| [&[0xfb][..], &vec![0xff; width - 1]].concat();
+    let m31 = M31.to_le_bytes().to_vec();
+    let level = |p: &[u8], coefficients: &[u8]| {
+        let mut out = vec![];
+        for coefficient in coefficients {
+            out.push(*coefficient);
+            out.extend(vec![0; p.len() - 1]);
+        }
+        out
+    };
+    let tower = |p: &[u8], degree: u8| [&[degree][..], &level(p, &[5]), &vec![0; (usize::from(degree) - 1) * p.len()]].concat();
+    let sum = [[MUL, 1, 2], [ADD, 0, 3]];
+    let horner = [[MUL, 0, 1], [ADD, 3, 2]];
+    let square = [[MUL, 0, 0], [SUB, 3, 1]];
+    let mut actual = vec![];
+    let mut charge = |p: &[u8], levels: &[u8], degree: usize, gates: &[[u8; 3]], cols: u16, flags: u8| {
+        let a_mode = if gates == horner { A_SCALAR } else { 0 };
+        let level = u8::from(degree > 1) * if levels == qm31_levels() { 2 } else { 1 };
+        let plan = plan(1, cols, [level; 3], flags | a_mode, gates);
+        let cells = |count: u16| vec![0; usize::from(count) * degree * p.len()];
+        let (a, b) = (cells(if a_mode == 0 { cols } else { 1 }), cells(cols));
+        let mask = if flags & MASKED != 0 { vec![0; usize::from(cols).div_ceil(8)] } else { vec![] };
+        let inputs: [&[u8]; 5] = [&cells(1), &a, &b, &mask, &plan];
+        let define = ScriptBuilder::new().add_data(p).unwrap().add_data(levels).unwrap().add_op(OpFieldDefine).unwrap().drain();
+        let (result, used) = run(&script(Some((p, levels)), inputs).drain(), true, u64::MAX);
+        assert!(matches!(result, Ok(()) | Err(TxScriptError::EvalFalse)), "{result:?}");
+        actual.push(used - run(&define, true, u64::MAX).1 - (degree * p.len()) as u64);
+    };
+    let qm31 = qm31_levels();
+    for gates in [&sum, &horner, &square] {
+        for cols in [15, 16, 256, 257] {
+            charge(&m31, &[], 1, gates, cols, 0);
+            charge(&m31, &qm31, 4, gates, cols, 0);
+        }
+        for flags in [MASKED, REVERSE, MASKED | REVERSE] {
+            charge(&m31, &qm31, 4, gates, 257, flags);
+        }
+        // Widths that do and do not fill a backend, and towers with and without a quadratic first level.
+        for width in [1, 4, 7, 8, 15, 16, 32, 48, 64, 128, 256, 512] {
+            let p = modulus(width);
+            charge(&p, &[], 1, gates, 257, 0);
+            charge(&p, &tower(&p, 2), 2, gates, 17, 0);
+            charge(&p, &tower(&p, 3), 3, gates, 17, MASKED);
+        }
+    }
+    assert_eq!(actual, PRICES);
+}
+
+#[rustfmt::skip]
+const PRICES: [u64; 141] = [
+    8821, 11_782, 5774, 8354, 10_094, 42_914, 10_372, 43_846, 68_242, 43_846,
+    68_242, 38_107, 12_265, 22_727, 22_111, 10_033, 16_217, 38_464, 12_649, 23_444,
+    22_468, 10_417, 16_934, 65_230, 18_523, 37_580, 49_234, 16_291, 31_070, 88_674,
+    25_857, 53_498, 245_470, 61_261, 138_416, 229_474, 59_029, 131_906, 758_754, 181_533,
+    422_930, 2_808_034, 651_181, 1_541_810, 10_869_474, 2_489_037, 5_926_898,
+    8737, 11_446, 7306, 12_070, 15_850, 56_464, 16_328, 57_722, 72_095, 71_600,
+    72_095, 32_955, 15_531, 25_290, 24_895, 14_291, 23_430, 35_424, 16_999, 31_274,
+    27_364, 15_759, 29_414, 63_758, 32_949, 62_885, 55_698, 31_709, 59_444, 102_882,
+    59_043, 117_776, 268_766, 145_023, 304_121, 260_706, 143_783, 300_680, 830_178, 433_551,
+    931_448, 2_984_418, 1_494_239, 3_252_824, 11_354_082, 5_540_223, 12_134_936,
+    8821, 11_782, 9274, 12_430, 117_994, 167_950, 118_447, 168_598, 168_598, 168_598,
+    168_598, 135_437, 17_399, 27_930, 119_441, 15_167, 24_582, 139_549, 18_759, 33_914,
+    123_553, 16_527, 30_566, 217_207, 40_743, 72_041, 201_211, 38_511, 68_693, 310_757,
+    70_565, 137_123, 663_133, 170_961, 349_835, 647_137, 168_729, 346_487, 1_789_049, 501_281,
+    1_055_231, 5_949_481, 1_711_281, 3_632_783, 21_776_777, 6_310_865, 13_428_143,
+];

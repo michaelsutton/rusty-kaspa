@@ -1,7 +1,7 @@
 //! Towers over ordinary residues, using the smallest supported integer that holds the modulus.
 
 use crate::{
-    FieldOp, Reduction, Tower, TowerError,
+    FieldOp, ReduceCounts, Reduction, Tower, TowerError,
     coefficients::{self, Residues},
 };
 use alloc::{boxed::Box, vec::Vec};
@@ -68,12 +68,35 @@ macro_rules! sizes {
             }
 
             /// Reduces each row from its seed, returning the encoded final states in row order.
+            /// Empty seeds are zeros. `defer` does not change the result.
             /// Every supplied element must be canonical, including unused or masked elements.
             /// The optional mask uses one bit per column, least significant first, with zero
             /// padding. An empty mask enables every column.
-            pub fn reduce(&mut self, plan: &Reduction<'_>, seeds: &[u8], a: &[u8], b: &[u8], mask: &[u8]) -> Result<Vec<u8>, TowerError> {
+            pub fn reduce(&mut self, plan: &Reduction<'_>, seeds: &[u8], a: &[u8], b: &[u8], mask: &[u8], defer: bool) -> Result<Vec<u8>, TowerError> {
                 match &mut self.0 {
-                    $(Inner::$size(t) => t.reduce(plan, seeds, a, b, mask),)+
+                    $(Inner::$size(t) => t.reduce(plan, seeds, a, b, mask, defer),)+
+                }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn has_kernel(&self) -> bool {
+                match &self.0 {
+                    $(Inner::$size(t) => t.has_kernel(),)+
+                }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn deferred(&self, plan: &Reduction<'_>) -> Option<bool> {
+                match &self.0 {
+                    $(Inner::$size(t) => t.linear(plan).map(|linear| linear.has_factor()),)+
+                }
+            }
+
+            /// Counts the work. `masked` tells whether there is a mask, whatever its value. None if the plan is invalid or
+            /// cannot be deferred.
+            pub fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool, defer: bool) -> Option<ReduceCounts> {
+                match &self.0 {
+                    $(Inner::$size(t) => t.reduce_counts(plan, zero_seeds, masked, defer),)+
                 }
             }
         }

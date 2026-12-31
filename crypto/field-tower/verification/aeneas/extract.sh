@@ -73,7 +73,7 @@ cd -- "$crate_dir"
 {
     printf 'Charon %s\n%s\n%s\n' "$charon_version" "$aeneas_version" "$rustc_version"
     printf 'Target %s, overflow checks enabled, residues feature enabled\n' "$target"
-    sha256sum src/lib.rs src/coefficients.rs src/residues.rs \
+    sha256sum src/lib.rs src/coefficients.rs src/residues.rs src/reduce.rs src/word.rs \
         "$tool_home/archives/ruint-$ruint_version.crate" "$tool_home/archives/ruint-macro-$ruint_macro_version.crate"
 } >"$output_dir/provenance.txt"
 
@@ -83,7 +83,9 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
     --start-from crate::Tower::new --start-from crate::Tower::apply \
     --start-from crate::Tower::operation_counts --start-from crate::coefficients \
     --start-from crate::residues::ResidueTower::define --start-from crate::residues::ResidueTower::apply \
-    --start-from crate::residues::ResidueTower::operation_counts --opaque ruint \
+    --start-from crate::residues::ResidueTower::operation_counts --start-from crate::word::Word::recognize \
+    --start-from crate::word::Word::apply --start-from crate::word::Word::sum \
+    --start-from crate::reduce::Reduction::result_level --opaque ruint \
     --dest-file "$output_dir/field_tower.llbc" \
     -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target "$target" -C overflow-checks=yes --cfg 'feature="residues"' \
@@ -94,9 +96,12 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
 fi
 
 # Keep the generated Rust translation distinct from the numerical library model.
+# The Lean library has no model for two methods of `Step` that the loops do not call. Reject any other warning.
 if ! "$aeneas" -backend lean -namespace FieldTower -dest "$model_dir" -no-progress-bar \
-    -loops-to-rec -all-computable -split-files -warnings-as-errors -emit-json "$output_dir/field_tower.llbc" \
-    >"$output_dir/aeneas.log" 2>&1; then
+    -loops-to-rec -all-computable -split-files -emit-json "$output_dir/field_tower.llbc" \
+    >"$output_dir/aeneas.log" 2>&1 ||
+    grep -E '(Warn|Error)' "$output_dir/aeneas.log" |
+    grep -qvE "trait decl 'core::iter::range::Step', could not find the information for item '(for|back)ward_overflowing'"; then
     cat "$output_dir/aeneas.log" >&2
     exit 1
 fi
@@ -137,6 +142,10 @@ for backend in U64 Uint; do
     done
 done
 require_definition "$model_dir/Funs.lean" 'coefficients.ResiduesU64.Insts.Field_towerBaseU64.add_mul'
+for method in recognize apply sum; do
+    require_definition "$model_dir/Funs.lean" "word.Word.$method"
+done
+require_definition "$model_dir/Funs.lean" 'reduce.Reduction.result_level'
 
 rm -- "$model_dir/TypesExternal_Template.lean" "$model_dir/FunsExternal_Template.lean"
 cp -- "$script_dir/FieldTower/TypesExternal.lean" "$script_dir/FieldTower/FunsExternal.lean" "$model_dir/"

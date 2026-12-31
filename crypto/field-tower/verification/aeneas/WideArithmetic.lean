@@ -50,6 +50,9 @@ private theorem ge_spec (a b : ruint.Uint BITS LIMBS) :
     ruint.Uint.Insts.CoreCmpPartialOrdUint.ge a b ⦃ result => result = decide (b.val ≤ a.val) ⦄ := by
   exact (spec_ok _).mpr rfl
 
+private theorem zero_word : ruint.Uint.ZERO BITS LIMBS = .ok (RuintModel.wrap BITS LIMBS 0) ∧
+    (RuintModel.wrap BITS LIMBS 0).val = 0 := ⟨rfl, Nat.zero_mod _⟩
+
 theorem zero_spec (base : Residues (ruint.Uint BITS LIMBS)) [NeZero base.modulus.val] :
     zero base ⦃ result => canonical base result ∧ repr base.modulus.val result = 0 ⦄ := by
   unfold zero ruint.Uint.ZERO
@@ -75,7 +78,7 @@ private theorem add_word_spec (base : Residues (ruint.Uint BITS LIMBS))
   have hp := radix_bound base.modulus
   by_cases over : r ≤ a.val + b.val
   · have hover : carry = true := hcarry.trans (decide_eq_true over)
-    rw [ite_eq_left hover]
+    rw [ite_eq_left hover, Aeneas.Std.bind_ok]
     apply spec_mono (wrapping_sub_spec sum base.modulus)
     intro result hresult
     have bounded : a.val + b.val - r < r := by change p < r at hp; omega
@@ -90,14 +93,15 @@ private theorem add_word_spec (base : Residues (ruint.Uint BITS LIMBS))
     rw [hresult, Nat.mod_eq_sub_mod hle, Nat.mod_eq_of_lt reduced]
   · have hno : carry = false := hcarry.trans (decide_eq_false over)
     rw [ite_eq_right (show ¬ carry = true by simp [hno])]
-    apply spec_bind (ge_spec sum base.modulus)
-    intro ge hge
+    obtain ⟨ge, eval, hge⟩ : ∃ ge, ruint.Uint.Insts.CoreCmpPartialOrdUint.ge sum base.modulus = .ok ge ∧
+        ge = decide (base.modulus.val ≤ sum.val) := ⟨_, rfl, rfl⟩
+    rw [eval, Aeneas.Std.bind_ok]
     have hlow : sum.val = a.val + b.val := by
       change sum.val = (a.val + b.val) % r at hsum
       rwa [Nat.mod_eq_of_lt (Nat.lt_of_not_ge over)] at hsum
     by_cases greater : p ≤ sum.val
     · have hg : ge = true := hge.trans (decide_eq_true greater)
-      rw [ite_eq_left hg]
+      rw [ite_eq_left hg, Aeneas.Std.bind_ok]
       apply spec_mono (wrapping_sub_spec sum base.modulus)
       intro result hresult
       have hle : p ≤ a.val + b.val := hlow ▸ greater
@@ -107,9 +111,11 @@ private theorem add_word_spec (base : Residues (ruint.Uint BITS LIMBS))
         Nat.add_mod_left, Nat.mod_eq_of_lt (show a.val + b.val - p < r from reduced.trans hp)] at hresult
       rw [hresult, Nat.mod_eq_sub_mod hle, Nat.mod_eq_of_lt reduced]
     · have hg : ge = false := hge.trans (decide_eq_false greater)
-      rw [ite_eq_right (show ¬ ge = true by simp [hg])]
-      apply (spec_ok _).mpr
-      rw [hlow, Nat.mod_eq_of_lt (show a.val + b.val < p by omega)]
+      rw [ite_eq_right (show ¬ ge = true by simp [hg]), zero_word.1, Aeneas.Std.bind_ok]
+      apply spec_mono (wrapping_sub_spec sum _)
+      intro result hresult
+      rw [zero_word.2, Nat.sub_zero, Nat.add_mod_right, Nat.mod_eq_of_lt (radix_bound sum)] at hresult
+      rw [hresult, hlow, Nat.mod_eq_of_lt (show a.val + b.val < p by omega)]
 
 theorem add_spec (base : Residues (ruint.Uint BITS LIMBS)) [NeZero base.modulus.val]
     (a b : ruint.Uint BITS LIMBS) (ha : canonical base a) (hb : canonical base b) :
@@ -139,7 +145,7 @@ private theorem sub_word_spec (base : Residues (ruint.Uint BITS LIMBS))
   change diff.val = (a.val + r - b.val) % r at hdiff
   by_cases under : a.val < b.val
   · have hu : borrow = true := by simpa [under] using hborrow
-    rw [ite_eq_left hu]
+    rw [ite_eq_left hu, Aeneas.Std.bind_ok]
     apply spec_mono (wrapping_add_spec diff base.modulus)
     intro result hresult
     have bounded : a.val + r - b.val < r := by omega
@@ -151,8 +157,11 @@ private theorem sub_word_spec (base : Residues (ruint.Uint BITS LIMBS))
       Nat.add_mod_left, Nat.mod_eq_of_lt (reduced.trans hp)] at hresult
     rw [hresult, Nat.mod_eq_of_lt reduced]
   · have hu : borrow = false := by simpa [under] using hborrow
-    rw [ite_eq_right (show ¬ borrow = true by simp [hu])]
-    apply (spec_ok _).mpr
+    rw [ite_eq_right (show ¬ borrow = true by simp [hu]), zero_word.1, Aeneas.Std.bind_ok]
+    apply spec_mono (wrapping_add_spec diff _)
+    intro result hresult
+    rw [zero_word.2, Nat.add_zero, Nat.mod_eq_of_lt (radix_bound diff)] at hresult
+    rw [hresult]
     have reduced : a.val - b.val < p := by omega
     rw [show a.val + r - b.val = r + (a.val - b.val) by omega, Nat.add_mod_left,
       Nat.mod_eq_of_lt (reduced.trans hp)] at hdiff

@@ -44,6 +44,7 @@ tower_modules=(
     TowerSpec TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerQuotient TowerEncoding
     TowerConvolution TowerRemainder TowerReduction TowerElements TowerSubtraction TowerProduct TowerShortcuts TowerNormalForm
     TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique TowerExamples TowerTheorems TowerAdditionalTheorems
+    TowerSums LinearReduction DeferredSums ReductionPrice ScriptVerdict WordKernel KernelTower MixedLevels Encodings
 )
 (
     cd -- "$script_dir/.."
@@ -63,6 +64,7 @@ modules=(
     MulEvaluation MulSparseMath MulConvolutionMath MulReductionMath MulModel MulCorrect
     MixedProduct MulBlocks MulWrapper ApplyArithmetic PublicProof EndToEnd PublicTheorems MontgomeryPublic
     NativeArithmetic NativeCodec NativeBackend WideArithmetic WideCodec
+    KernelLoops KernelCells KernelRefinement LevelCheck
     ResidueSpec ResidueDefine ResidueApply ResidueEndToEnd ResidueTheorems
 )
 for module in "${modules[@]}"; do
@@ -100,7 +102,9 @@ run_cmd do
     `FieldTower.coefficients.valid_modulus, `FieldTower.coefficients.word,
     `FieldTower.coefficients.ResiduesU64.new, `FieldTower.coefficients.ResiduesUint.new,
     `FieldTower.residues.ResidueTower.define, `FieldTower.residues.ResidueTower.apply,
-    `FieldTower.residues.ResidueTower.operation_counts]
+    `FieldTower.residues.ResidueTower.operation_counts,
+    `FieldTower.word.Word.recognize, `FieldTower.word.Word.apply, `FieldTower.word.Word.sum,
+    `FieldTower.reduce.Reduction.result_level]
   let mut methods := methods
   for backend in ["U64", "Uint"] do
     let adapter := s!"FieldTower.coefficients.Residues{backend}.Insts.Field_towerBase{backend}"
@@ -162,6 +166,12 @@ run_cmd do
     (`WideCodec, `FieldTowerVerification.Wide.decode_spec),
     (`WideCodec, `FieldTowerVerification.Wide.encode_spec),
     (`WideCodec, `FieldTowerVerification.Wide.codec_laws),
+    (`KernelRefinement, `FieldTowerVerification.Kernel.recognize_correct),
+    (`KernelRefinement, `FieldTowerVerification.Kernel.apply_mul_correct),
+    (`KernelRefinement, `FieldTowerVerification.Kernel.apply_add_correct),
+    (`KernelRefinement, `FieldTowerVerification.Kernel.apply_sub_correct),
+    (`KernelRefinement, `FieldTowerVerification.Kernel.sum_correct),
+    (`LevelCheck, `FieldTowerVerification.Levels.result_level_spec),
     (`ResidueDefine, `FieldTowerVerification.residue_define_matches),
     (`ResidueApply, `FieldTowerVerification.residue_apply_matches),
     (`ResidueApply, `FieldTowerVerification.residue_counts_matches),

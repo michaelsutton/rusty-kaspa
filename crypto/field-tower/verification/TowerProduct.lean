@@ -8,24 +8,24 @@ universe u
 
 variable {R S : Type u} [Lean.Grind.CommRing R] [Lean.Grind.CommRing S]
 
-private def packCoeffs (lower : Tower R) (coeffs : List (List R))
+def packCoeffs (lower : Tower R) (coeffs : List (List R))
     (h : ∀ coeff ∈ coeffs, coeff.length = lower.width) : List lower.Element :=
   coeffs.pmap (fun coeff hr => ⟨coeff, hr⟩) h
 
 omit [Lean.Grind.CommRing R] in
-private theorem packCoeffs_length (lower : Tower R) (coeffs : List (List R))
+theorem packCoeffs_length (lower : Tower R) (coeffs : List (List R))
     (h : ∀ coeff ∈ coeffs, coeff.length = lower.width) : (packCoeffs lower coeffs h).length = coeffs.length :=
   List.length_pmap
 
 omit [Lean.Grind.CommRing R] in
-private theorem map_packCoeffs {A : Type u} (lower : Tower R) (coeffs : List (List R))
+theorem map_packCoeffs {A : Type u} (lower : Tower R) (coeffs : List (List R))
     (h : ∀ coeff ∈ coeffs, coeff.length = lower.width) (g : List R → A) :
     (packCoeffs lower coeffs h).map (fun coeff => g coeff.val) = coeffs.map g := by
   rw [packCoeffs, List.map_pmap]
   exact List.pmap_eq_map _
 
 omit [Lean.Grind.CommRing R] in
-private theorem flattenCoeffs_length (lower : Tower R) (coeffs : List lower.Element) :
+theorem flattenCoeffs_length (lower : Tower R) (coeffs : List lower.Element) :
     (coeffs.map Subtype.val).flatten.length = coeffs.length * lower.width := by
   induction coeffs with
   | nil => simp
@@ -34,7 +34,7 @@ private theorem flattenCoeffs_length (lower : Tower R) (coeffs : List lower.Elem
       List.length_cons, Nat.add_mul, Nat.one_mul]
     exact Nat.add_comm _ _
 
-private theorem eval_flattenCoeffs (lower : Tower R) (reductionCoeffs : List (List R)) (f : RingMap R S)
+theorem eval_flattenCoeffs (lower : Tower R) (reductionCoeffs : List (List R)) (f : RingMap R S)
     (x : Nat → S) (coeffs : List lower.Element) (h : coeffs.length = reductionCoeffs.length) :
     (Tower.step lower reductionCoeffs).eval f x (coeffs.map Subtype.val).flatten =
       TowerLaws.evalFrom (x lower.depth) 0 (coeffs.map (fun c => lower.eval f x c.val)) := by
@@ -47,12 +47,12 @@ private theorem eval_flattenCoeffs (lower : Tower R) (reductionCoeffs : List (Li
     simpa only [List.length_map, h] using blocks_of_flatten uniform
   simp only [eval, chunks, List.map_map, Function.comp_def]
 
-private def splitElement (lower : Tower R) (coeffs : List (List R))
+def splitElement (lower : Tower R) (coeffs : List (List R))
     (a : (Tower.step lower coeffs).Element) : List lower.Element :=
   packCoeffs lower (blocks lower.width coeffs.length a.val) (blocks_uniform a.property)
 
 omit [Lean.Grind.CommRing R] in
-private theorem splitElement_length (lower : Tower R) (coeffs : List (List R))
+theorem splitElement_length (lower : Tower R) (coeffs : List (List R))
     (a : (Tower.step lower coeffs).Element) : (splitElement lower coeffs a).length = coeffs.length := by
   rw [splitElement, packCoeffs_length, blocks_length]
 

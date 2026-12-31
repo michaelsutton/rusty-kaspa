@@ -13,19 +13,29 @@ Txscript enables the crate’s `residues` feature. [Txscript caller](../../txscr
 | Arithmetic | Addition, subtraction and multiplication at equal or mixed levels, including optimized branches, termination, indexing and scratch bounds | [Generic API](aeneas/PublicTheorems.lean) |
 | Coefficients to bytes | Low-first canonical encoding, exact result width and both round trips on complete coefficients | [Codec](aeneas/CodecTheorems.lean) |
 | Production API | Exact result or error for arbitrary byte slices, tower reuse after success or failure, and scheduled operation counts | [Production API](aeneas/ResidueTheorems.lean) |
+| Reductions | Each step of the deferred schedule of `OpFieldReduce` keeps the result of one gate at a time: collecting the terms over the active columns, inputs of several levels, and adding products before one reduction | [Schedule](LinearReduction.lean), [levels](MixedLevels.lean), [sums](DeferredSums.lean) |
+| Price of a reduction | For a plan that reads its inputs, lower than the separate gates from six gate evaluations on. The counted blocks, cells and sums do not depend on the bits of a mask | [Prices](ReductionPrice.lean) |
+| 31-bit kernels | Products, sums of up to 2^32 products, sums and differences of canonical operands have the coefficients of the generic tower that the stored levels describe, for operands of any two levels. The [extracted Rust code](aeneas/KernelRefinement.lean) computes them | [Words](WordKernel.lean), [tower](KernelTower.lean) |
+| Encodings | A backend may pack a whole level into one coefficient, such as a binary field into bits. If its operations are those of the level (`Packs`), its reductions have the result of single coefficients. [The level check](aeneas/LevelCheck.lean) accepts the plans that a check by width accepts, if the widths differ | [Encodings](Encodings.lean) |
+| Scripts that use reductions | At equal prices, the schedule does not change the verdict of a script over one tower | [Verdict](ScriptVerdict.lean) |
 | Independent Anneal check | `reduction_index` with overflow checks disabled. The separate multiply-accumulate check remains open | [Specification](index/Spec.lean), [diagnostic](#inspect-the-open-anneal-multiplication-goals) |
 
 ## Reading guide
 
 1. Start with [TowerSpec.lean](TowerSpec.lean) and [TowerTheorems.lean](TowerTheorems.lean) for the mathematical operations and their guarantees.
 2. Read [PublicSpec.lean](aeneas/PublicSpec.lean) and [PublicTheorems.lean](aeneas/PublicTheorems.lean) for the generic byte API, including mixed-level operations and error cases.
-3. Read [ResidueSpec.lean](aeneas/ResidueSpec.lean) and [ResidueTheorems.lean](aeneas/ResidueTheorems.lean) for the production API. The first statement covers `ResidueTower::define` followed by `ResidueTower::apply`.
+3. Read `deferred_eq_byGates`, `reduce_correct`, `mixed_deferred`, `deferredSum_eq_sum`, `blockSum_eq_sum` and `charge_lt_separate` for the reductions.
+4. Read `recognize_correct`, `apply_mul_correct` and `sum_correct` in [KernelRefinement.lean](aeneas/KernelRefinement.lean) for the kernels.
+5. Read [ResidueSpec.lean](aeneas/ResidueSpec.lean) and [ResidueTheorems.lean](aeneas/ResidueTheorems.lean) for the production API. The first statement covers `ResidueTower::define` followed by `ResidueTower::apply`.
 
 ## Remaining assumptions and scope
 
 - Moduli of 1 to 8 bytes use the verified native `u64` backend. For 9 to 512 bytes, verification covers the Rust adapters and assumes the [external `ruint` contracts](aeneas/README.md#external-ruint-contracts).
 - The results rely on the pinned [Charon and Aeneas translation](aeneas/README.md#reproduce) and its runtime models. Physical memory and stack availability are outside the model.
-- Verification ends at `ResidueTower`. Txscript error mapping, script-unit pricing and whole-VM resource accounting are outside its scope.
+- The proofs about the kernels and the level check cover the extracted Rust code of [word.rs](../src/word.rs) and `Reduction::result_level`. The proofs about the schedule cover the algorithm, not the Rust code of [linear.rs](../src/linear.rs), [reduce.rs](../src/reduce.rs) and [sums.rs](../src/sums.rs). Tests compare that code with separate operations and with the gate loop of commit 0524437 ([original/compare.sh](original/compare.sh)). [vectors/run.sh](vectors/run.sh) checks results over one tower against the Lean definitions, and that the charge is within the bounds of the theorems.
+- The steps of the deferred schedule have separate theorems. No single theorem composes them.
+- The theorems on prices use counts and prices that were copied from the Rust code by hand. The time of the work is measured, not proven.
+- Otherwise verification ends at `ResidueTower`. Txscript error mapping, script-unit pricing and whole-VM resource accounting are outside its scope.
 
 ## Reproduce the results
 
@@ -37,7 +47,14 @@ Run the standalone mathematics with Lean 4.36.0 from the repository root.
 (cd crypto/field-tower/verification && lake build)
 ```
 
-Run the pinned Aeneas replay on x86-64 Linux. It extracts the tower, the production residue API and its adapters. The replay compiles the Lean proofs and audits theorem dependencies against the allowed Lean axioms. [Setup and replay instructions](aeneas/README.md#reproduce)
+Check the reductions of the Rust code against the Lean definitions and against the original gate loop.
+
+```sh
+crypto/field-tower/verification/vectors/run.sh
+crypto/field-tower/verification/original/compare.sh
+```
+
+Run the pinned Aeneas replay on x86-64 Linux. It extracts the tower, the production residue API, its adapters and the 31-bit kernels. The replay compiles the Lean proofs and audits theorem dependencies against the allowed Lean axioms. [Setup and replay instructions](aeneas/README.md#reproduce)
 
 ```sh
 crypto/field-tower/verification/aeneas/setup.sh

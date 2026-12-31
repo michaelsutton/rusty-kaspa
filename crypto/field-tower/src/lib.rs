@@ -4,19 +4,31 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::{vec, vec::Vec};
 
 #[cfg(feature = "residues")]
 mod coefficients;
 #[cfg(feature = "residues")]
+mod linear;
+#[cfg(feature = "residues")]
 mod reduce;
 #[cfg(feature = "residues")]
 mod residues;
 #[cfg(feature = "residues")]
-pub use reduce::{Gate, InputMode, Reduction};
+mod sums;
+#[cfg(feature = "residues")]
+mod word;
+#[cfg(feature = "residues")]
+pub use linear::ReduceCounts;
+#[cfg(feature = "residues")]
+pub use reduce::{Gate, InputMode, Operand, Reduction};
 #[cfg(feature = "residues")]
 pub use residues::{BACKEND_BYTE_WIDTHS, DefineError, ResidueTower};
+#[cfg(feature = "residues")]
+pub use sums::{Kernel, SumBase};
 
 // Reference tags:
 // [HAC n]: "Handbook of Applied Cryptography", item or section n. https://cacr.uwaterloo.ca/hac/
