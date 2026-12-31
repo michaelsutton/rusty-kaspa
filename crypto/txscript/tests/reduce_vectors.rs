@@ -7,7 +7,7 @@ use kaspa_txscript::{TxScriptEngine, caches::Cache, opcodes::codes::*, script_bu
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::fmt::Write;
 
-const M31: u32 = (1 << 31) - 1;
+const MODULI: [u32; 2] = [(1 << 31) - 1, u32::MAX - 4];
 
 fn bytes(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
@@ -22,8 +22,10 @@ fn text(values: impl IntoIterator<Item = u64>) -> String {
 fn write_vectors() {
     let path = std::env::var("VECTORS").expect("VECTORS names the file");
     let mut rng = StdRng::seed_from_u64(7);
-    let (p, levels) = (M31.to_le_bytes(), [&[2][..], &bytes(&[M31 - 1, 0]), &[2], &bytes(&[2, 1, 0, 0])].concat());
-    let mut tower = ResidueTower::define(&p, &levels).unwrap();
+    let mut fields = MODULI.map(|modulus| {
+        let levels = [&[2][..], &bytes(&[modulus - 1, 0]), &[2], &bytes(&[2, 1, 0, 0])].concat();
+        (modulus, ResidueTower::define(&modulus.to_le_bytes(), &levels).unwrap(), levels)
+    });
     let (cache, reused) = (Cache::new(10), SigHashReusedValuesUnsync::new());
     let run = |script: &[u8]| {
         let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::from_script_with_script_units_limit(
@@ -39,6 +41,8 @@ fn write_vectors() {
     let mut out = String::new();
     let mut written = 0;
     while written < 1_000 {
+        let (modulus, tower, levels) = &mut fields[written % 2];
+        let modulus = *modulus;
         let modes = [rng.gen_range(0..3), rng.gen_range(0..4)];
         let count = rng.gen_range(1..8usize);
         let late = rng.gen_range(0..4) > 0;
@@ -66,11 +70,16 @@ fn write_vectors() {
         let state = rng.gen_range(a.max(b)..3);
         let mut input = |mode: usize, level: u8| {
             let elements = [usize::from(rows * cols), cols.into(), 1, 0][mode];
-            (0..elements << level).map(|_| if rng.gen_range(0..5) == 0 { M31 - 1 } else { rng.gen_range(0..M31) }).collect::<Vec<_>>()
+            (0..elements << level)
+                .map(|_| if rng.gen_range(0..5) == 0 { modulus - 1 } else { rng.gen_range(0..modulus) })
+                .collect::<Vec<_>>()
         };
         let (left, right) = (input(modes[0], a), input(modes[1], b));
-        let seeds: Vec<u32> =
-            if rng.gen_range(0..3) == 0 { vec![] } else { (0..usize::from(rows) << state).map(|_| rng.gen_range(0..M31)).collect() };
+        let seeds: Vec<u32> = if rng.gen_range(0..3) == 0 {
+            vec![]
+        } else {
+            (0..usize::from(rows) << state).map(|_| rng.gen_range(0..modulus)).collect()
+        };
         let mut mask: Vec<u8> = vec![];
         if rng.gen_range(0..2) == 0 {
             mask = (0..cols.div_ceil(8)).map(|_| rng.r#gen()).collect();
@@ -96,7 +105,15 @@ fn write_vectors() {
         encoded.extend(gates.iter().flatten());
         let script = |call: &[u8]| {
             let mut script = ScriptBuilder::new();
-            script.add_data(&p).unwrap().add_data(&levels).unwrap().add_op(OpFieldDefine).unwrap().add_data(&result).unwrap();
+            script
+                .add_data(&modulus.to_le_bytes())
+                .unwrap()
+                .add_data(levels)
+                .unwrap()
+                .add_op(OpFieldDefine)
+                .unwrap()
+                .add_data(&result)
+                .unwrap();
             for operand in operands.iter().chain([&encoded]) {
                 script.add_data(operand).unwrap();
             }
@@ -112,7 +129,7 @@ fn write_vectors() {
             [rows.into(), cols.into(), state.into(), a.into(), b.into(), modes[0] as u64, modes[1] as u64, reverse.into(), units];
         writeln!(
             out,
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{modulus}|{}|{}|{}|{}|{}|{}|{}",
             text(head),
             text(gates.iter().flatten().map(|v| u64::from(*v))),
             text(seeds.iter().map(|v| u64::from(*v))),

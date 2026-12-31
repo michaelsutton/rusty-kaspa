@@ -89,14 +89,22 @@ structure Separate where
   mulNumber : Nat
   mulProduct : Nat
 
-/-- The sizes of a modulus that have their own prices. The backends use 1, 2, 4, 8, 16, 32 or 64 limbs. -/
-inductive Size where
-  | bytes4 | bytes8 | bytes1to3 | bytes5to7
-  | limbs2 | limbs4 | limbs8 | limbs16 | limbs32 | limbs64
+/-- The backends that have their own prices: one limb with up to 4 or 8 bytes, and more limbs. -/
+inductive Backend where
+  | bytes4 | bytes8 | limbs2 | limbs4 | limbs8 | limbs16 | limbs32 | limbs64
   deriving DecidableEq, Repr
 
-def limbs : Size → Nat
-  | .bytes4 | .bytes8 | .bytes1to3 | .bytes5to7 => 1
+/-- `filled` tells whether the modulus has the full width of its backend, and `quadratic` whether the first level has
+degree two or there is no level. Both hold for all but some prices of the same backend. -/
+structure Size where
+  backend : Backend
+  filled : Bool := true
+  quadratic : Bool := true
+  deriving DecidableEq, Repr
+
+def limbs (size : Size) : Nat :=
+  match size.backend with
+  | .bytes4 | .bytes8 => 1
   | .limbs2 => 2
   | .limbs4 => 4
   | .limbs8 => 8
@@ -104,15 +112,17 @@ def limbs : Size → Nat
   | .limbs32 => 32
   | .limbs64 => 64
 
-/-- `REDUCE_SHORT_UNITS`, `REDUCE_WORD_UNITS` and `REDUCE_LIMB_UNITS`. -/
-def prices : Size → Prices
-  | .bytes4 => ⟨24, 7, 200, 26, 10⟩
-  | .bytes8 => ⟨24, 10, 300, 45, 10⟩
-  | .bytes1to3 => ⟨55, 7, 200, 26, 10⟩
-  | .bytes5to7 => ⟨55, 10, 300, 45, 10⟩
-  | size =>
-    let l := limbs size
-    ⟨30 + 4 * l + 2 * l * l, 30 + 8 * l + 6 * l * l, 30 + 120 * l + 6 * l * l, 59 + 81 * l + 13 * l * l, 10 * l⟩
+/-- `REDUCE_SHORT_UNITS`, `REDUCE_WORD_UNITS`, `REDUCE_LIMB_UNITS` and the two surcharges. -/
+def prices (size : Size) : Prices :=
+  let l := limbs size
+  let p : Prices := match size.backend with
+    | .bytes4 => ⟨24, 9, 200, 29, 10⟩
+    | .bytes8 => ⟨24, 10, 300, 45, 10⟩
+    | _ => ⟨30 + 4 * l + 2 * l * l, 30 + 8 * l + 6 * l * l, 30 + 120 * l + 6 * l * l, 51 + 81 * l + 15 * l * l, 20 + 10 * l⟩
+  let single := size.backend = .bytes4 ∨ size.backend = .bytes8
+  { p with
+    coefficient := p.coefficient + if size.filled then 0 else 31
+    reduced := p.reduced * if single ∧ !size.quadratic then 2 else 1 }
 
 /-- `ADD_NUMBER_UNITS`, `MUL_NUMBER_UNITS` and `MUL_PRODUCT_UNITS`, with 25% more on two and four limbs. -/
 def separate (size : Size) : Separate :=
@@ -123,11 +133,12 @@ def separate (size : Size) : Separate :=
 
 def addCall := 1060
 def mulCall := 1020
+/-- `REDUCE_FIXED_UNITS`, with the 100 units that are charged before the plan is decoded. -/
+def callPrice := 4500
 def start := 150
 def visit := 30
-def callPrice := 4500
 def earlierCallPrice := 100
-def setupStarts := 8
+def setupStarts := 16
 def chunk := 256
 
 /-! ## One gate at a time -/
@@ -159,25 +170,27 @@ def cellGate (size : Size) (g : GateSize) : Nat :=
 private theorem gate_prices (size : Size) :
     (prices size).added + 4 * (prices size).coefficient ≤ (separate size).addNumber ∧
     4 * (prices size).coefficient ≤ (separate size).mulNumber ∧
-    (prices size).reduced ≤ (separate size).mulProduct := by
-  cases size <;> decide
+    (prices size).reduced ≤ (separate size).mulProduct ∧
+    start + visit ≤ 215 := by
+  obtain ⟨backend, filled, quadratic⟩ := size
+  cases backend <;> cases filled <;> cases quadratic <;> decide
 
-/-- A gate leaves room for 840 units and for four coefficients of each coefficient of its result. -/
+/-- A gate leaves room for 805 units and for four coefficients of each coefficient of its result. -/
 theorem cellGate_le (size : Size) (g : GateSize) :
-    cellGate size g + 840 + 4 * (g.degree * (prices size).coefficient) ≤ separateGate size g := by
+    cellGate size g + 805 + 4 * (g.degree * (prices size).coefficient) ≤ separateGate size g := by
   obtain ⟨kind, d, p, mixed, covers⟩ := g
-  obtain ⟨add, mul, product⟩ := gate_prices size
+  obtain ⟨add, mul, product, fixed⟩ := gate_prices size
   cases kind with
   | add =>
     have := Nat.mul_le_mul_left d add
     rw [Nat.mul_add, Nat.mul_left_comm] at this
-    simp only [cellGate, separateGate, addCall, start, visit]
+    simp only [cellGate, separateGate, addCall]
     omega
   | mul =>
     have number := Nat.mul_le_mul_left d mul
     have base := Nat.mul_le_mul covers product
     rw [Nat.mul_left_comm] at number
-    simp only [cellGate, separateGate, mulCall, start, visit]
+    simp only [cellGate, separateGate, mulCall]
     omega
 
 /-- The shape of a plan: cells, coefficients of the seed, A and B, and its gates. -/
@@ -217,24 +230,24 @@ private theorem le_sum {A : Type} (f : A → Nat) {x : A} {xs : List A} (h : x �
     · omega
     · have := ih h; omega
 
-private theorem sums_le {A : Type} (f g c : A → Nat) (one : ∀ x, f x + 840 + 4 * c x ≤ g x) (xs : List A) :
-    (xs.map f).sum + 840 * xs.length + 4 * (xs.map c).sum ≤ (xs.map g).sum := by
+private theorem sums_le {A : Type} (f g c : A → Nat) (one : ∀ x, f x + 805 + 4 * c x ≤ g x) (xs : List A) :
+    (xs.map f).sum + 805 * xs.length + 4 * (xs.map c).sum ≤ (xs.map g).sum := by
   induction xs with
   | nil => simp
   | cons x xs ih =>
     have := one x
     simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.mul_add]
-    generalize 840 = room at *
+    generalize 805 = room at *
     omega
 
 private theorem gates_le (size : Size) (gates : List GateSize) :
-    (gates.map (cellGate size)).sum + 840 * gates.length +
+    (gates.map (cellGate size)).sum + 805 * gates.length +
       4 * (gates.map fun g => g.degree * (prices size).coefficient).sum ≤ (gates.map (separateGate size)).sum :=
   sums_le _ _ _ (cellGate_le size) gates
 
-/-- **One gate at a time costs less than the separate opcodes**, by at least 840 units for each gate and cell. -/
+/-- **One gate at a time costs less than the separate opcodes**, by at least 805 units for each gate and cell. -/
 theorem byGates_le_separately (s : Shape) (used : s.Used) (size : Size) :
-    s.byGates size + 840 * (s.rows * s.columns * s.gates.length) ≤ s.separately size := by
+    s.byGates size + 805 * (s.rows * s.columns * s.gates.length) ≤ s.separately size := by
   obtain ⟨rows, columns, ⟨ga, ina, wa⟩, ⟨gb, inb, wb⟩, ⟨gl, inl, wl⟩⟩ := used
   have total := gates_le size s.gates
   let c := (prices size).coefficient
@@ -257,7 +270,7 @@ theorem byGates_le_separately (s : Shape) (used : s.Used) (size : Size) :
         congr 1; omega
   have scaled := Nat.mul_le_mul_left (s.rows * s.columns) total
   simp only [Nat.mul_add] at scaled
-  have gates : 840 * (s.rows * s.columns * s.gates.length) = s.rows * s.columns * (840 * s.gates.length) := by
+  have gates : 805 * (s.rows * s.columns * s.gates.length) = s.rows * s.columns * (805 * s.gates.length) := by
     rw [Nat.mul_left_comm]
   unfold Shape.byGates Shape.separately
   rw [gates]
@@ -271,12 +284,15 @@ theorem byGates_le_separately (s : Shape) (used : s.Used) (size : Size) :
 def charge (byGates : Nat) (deferred : Option Nat) (planBytes : Nat) : Nat :=
   callPrice + planBytes + min byGates (deferred.getD byGates)
 
+private theorem call_le : earlierCallPrice ≤ callPrice ∧ callPrice ≤ 4500 := by decide
+
 /-- **The charge is at most the earlier charge plus the higher call price**, for every plan, tower and modulus. -/
 theorem charge_le_separate (s : Shape) (used : s.Used) (size : Size) (deferred : Option Nat) (bytes : Nat) :
     charge (s.byGates size) deferred bytes ≤
       earlierCallPrice + bytes + s.separately size + (callPrice - earlierCallPrice) := by
   have := byGates_le_separately s used size
-  unfold charge callPrice earlierCallPrice
+  have call := call_le
+  unfold charge earlierCallPrice at *
   omega
 
 /-- **The charge is lower as soon as six gates are evaluated.** -/
@@ -284,7 +300,8 @@ theorem charge_lt_separate (s : Shape) (used : s.Used) (size : Size) (deferred :
     (enough : 6 ≤ s.rows * s.columns * s.gates.length) :
     charge (s.byGates size) deferred bytes < earlierCallPrice + bytes + s.separately size := by
   have := byGates_le_separately s used size
-  unfold charge callPrice earlierCallPrice
+  have call := call_le
+  unfold charge earlierCallPrice at *
   omega
 
 /-! ## Deferred reductions -/
@@ -292,7 +309,7 @@ theorem charge_lt_separate (s : Shape) (used : s.Used) (size : Size) (deferred :
 def ceilDiv (n k : Nat) : Nat := (n + k - 1) / k
 
 /-- The counts of `reduce_counts` that depend on the columns, for a factor with `powers` kept powers. A plan without a
-factor has one block for each `chunk` columns and reduces its sums once for each row. -/
+factor has one block for each `chunk` columns and reduces its sums once for each row. Selecting the columns of a mask has its own count, which covers all columns. -/
 structure Work where
   blocks : Nat
   cells : Nat
@@ -308,8 +325,8 @@ def factorWork (rows powers columns : Nat) : Work :=
 theorem ceilDiv_le {active columns : Nat} (k : Nat) (h : active ≤ columns) : ceilDiv active k ≤ ceilDiv columns k :=
   Nat.div_le_div_right (by omega)
 
-/-- **A mask cannot add work.** The number of powers comes from the plan, so fewer active columns never need more
-blocks, cells or sums than the charged ones. -/
+/-- **A mask cannot raise these counts.** The number of powers comes from the plan, so fewer active columns never need
+more blocks, cells or sums than the charged ones. -/
 theorem deferred_work_le {active columns : Nat} (rows powers : Nat) (h : active ≤ columns) :
     (plainWork rows active).blocks ≤ (plainWork rows columns).blocks ∧
     (plainWork rows active).cells ≤ (plainWork rows columns).cells ∧
@@ -323,7 +340,7 @@ theorem deferred_work_le {active columns : Nat} (rows powers : Nat) (h : active 
 and the charge covers four. -/
 example : ceilDiv 15 3 = 5 ∧ ceilDiv 16 4 = 4 := by decide
 
-private theorem ceilDiv_sixteenth {n : Nat} (h : 16 ≤ n) : 16 * (setupStarts + ceilDiv n chunk) ≤ 10 * n := by
+private theorem ceilDiv_sixteenth {n : Nat} (h : 16 ≤ n) : 16 * (setupStarts + ceilDiv n chunk) ≤ 18 * n := by
   unfold ceilDiv setupStarts chunk
   omega
 
@@ -341,7 +358,8 @@ def pairSeparately (size : Size) (wide full n : Nat) : Nat :=
 private theorem sum_prices (size : Size) :
     48 * (prices size).product + 3 * max (prices size).sum (prices size).reduced ≤ 16 * (separate size).mulProduct ∧
     7 * (prices size).coefficient ≤ (separate size).mulNumber := by
-  cases size <;> decide
+  obtain ⟨backend, filled, quadratic⟩ := size
+  cases backend <;> cases filled <;> cases quadratic <;> decide
 
 /-- **A sum of 16 or more products costs at most a third of the separate opcodes**, over every tower and modulus. -/
 theorem sum_cheaper (size : Size) (low : Level) (valid : ∀ l ∈ low, 2 ≤ l.k) (parts full n : Nat)
@@ -381,8 +399,10 @@ theorem sum_cheaper (size : Size) (low : Level) (valid : ∀ l ∈ low, 2 ≤ l.
       _ ≤ _ := Nat.mul_le_mul_left n (Nat.mul_le_mul_left wide coefficient)
   -- Starts.
   have starts : 3 * ((setupStarts + ceilDiv n chunk) * start) ≤ n * (mulCall + addCall) := by
-    have := ceilDiv_sixteenth long
-    unfold start mulCall addCall
+    have few := ceilDiv_sixteenth long
+    have price : start ≤ 200 := by decide
+    have := Nat.mul_le_mul_left (setupStarts + ceilDiv n chunk) price
+    unfold mulCall addCall
     omega
   -- Products and the reduction of their sums.
   have once : parts * (span low * (prices size).sum + reductions low * (prices size).reduced) ≤ full * most := by
@@ -425,7 +445,8 @@ private theorem horner_prices (size : Size) :
     17 * (prices size).reduced + 64 * (prices size).product + 9 * max (prices size).sum (prices size).reduced ≤
       64 * (separate size).mulProduct ∧
     4 * (prices size).coefficient ≤ (separate size).mulNumber := by
-  cases size <;> decide
+  obtain ⟨backend, filled, quadratic⟩ := size
+  cases backend <;> cases filled <;> cases quadratic <;> decide
 
 /-- **A Horner fold of 64 or more columns costs less than the separate opcodes**, over every tower and modulus.
 The number of powers is the root of the cells, so its square is at most the cells. -/
@@ -477,7 +498,9 @@ theorem horner_cheaper (size : Size) (degree products value sums reductions rows
       _ ≤ _ := Nat.mul_le_mul_left _ (Nat.mul_le_mul_left _ coefficient)
   -- Starts.
   have starts : (setupStarts + 2 * blocks) * start ≤ cells * (mulCall + addCall) := by
-    unfold setupStarts start mulCall addCall
+    have price : start ≤ 200 := by decide
+    have := Nat.mul_le_mul_left (setupStarts + 2 * blocks) price
+    unfold setupStarts mulCall addCall at *
     omega
   -- Powers, steps, products and sums.
   have moves : 64 * ((powers - 1) * products + blocks * products) ≤ 17 * (cells * products) := by
@@ -528,11 +551,11 @@ def qm31 : Level := [⟨2, 1⟩, ⟨2, 1⟩]
 
 example : degree qm31 = 4 ∧ products qm31 = 25 ∧ span qm31 = 9 ∧ reductions qm31 = 8 := by decide
 
-/-- 1,024 products of QM31 elements cost 315,296 units in place of 10,276,864. -/
-example : sumPrice .bytes4 qm31 1 1024 = 315296 ∧ pairSeparately .bytes4 4 25 1024 = 10276864 := by decide
+/-- 1,024 products of QM31 elements cost 349,288 units in place of 10,276,864. -/
+example : sumPrice ⟨.bytes4, true, true⟩ qm31 1 1024 = 349288 ∧ pairSeparately ⟨.bytes4, true, true⟩ 4 25 1024 = 10276864 := by decide
 
-/-- A Horner fold of 1,024 M31 values at a QM31 point costs 130,886 units with 32 powers. -/
-example : hornerPrice .bytes4 4 25 1 4 0 1 32 1024 = 130886 := by decide
+/-- A Horner fold of 1,024 M31 values at a QM31 point costs 145,003 units with 32 powers. -/
+example : hornerPrice ⟨.bytes4, true, true⟩ 4 25 1 4 0 1 32 1024 = 145003 := by decide
 
 #print axioms span_add_reductions_le
 #print axioms byGates_le_separately

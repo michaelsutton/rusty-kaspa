@@ -82,7 +82,7 @@ fn main() {
                     _ => {}
                 }
                 let modes = [if case % 6 == 0 { 2 } else { rng.below(3) }, rng.below(4)];
-                let (rows, cols) = (1 + rng.below(5), if rng.below(3) == 0 { 1 + rng.below(16) } else { 16 + rng.below(60) });
+                let (rows, cols) = (if rng.below(100) == 0 { 257 } else { 1 + rng.below(5) }, if rng.below(3) == 0 { 1 + rng.below(16) } else { 16 + rng.below(60) });
                 let a = rng.below(3);
                 let b = if modes[1] == 3 { 0 } else { rng.below(3) };
                 let state = a.max(b) + rng.below(3 - a.max(b));
@@ -123,7 +123,7 @@ fn main() {
                 match expected {
                     Ok(_) => {
                         equal += 1;
-                        deferred += usize::from(new.reduce_counts(&new_plan, false, true).is_some());
+                        deferred += usize::from(new.reduce_counts(&new_plan, false, !mask.is_empty(), true).is_some());
                     }
                     Err(_) => errors += 1,
                 }

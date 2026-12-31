@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks results and prices of the Rust code against the Lean definitions. Needs `lake build` first.
+# Checks results of the Rust code against the Lean definitions, and its charges against the proven bounds. Needs `lake build` first.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 file=$(mktemp)

@@ -1,17 +1,30 @@
 //! Sums of products that are reduced once.
 
 use crate::{Base, coefficients::Residues};
+use alloc::vec::Vec;
 use ruint::Uint;
 
 pub trait SumBase: Base {
     /// Must hold 2^64 products of canonical coefficients.
     type Sum: Clone;
 
+    /// The multiplicative identity.
     fn one(&self) -> Self::E;
     fn sum_zero(&self) -> Self::Sum;
 
     fn sum_add_mul(&self, sum: &mut Self::Sum, a: &Self::E, b: &Self::E);
+    /// Returns the sum of the products as a canonical coefficient, which is zero after [`Self::sum_zero`].
     fn sum_reduce(&self, sum: &Self::Sum) -> Self::E;
+
+    /// Appends the encoding of every value.
+    fn encode_all(&self, values: &[Self::E], out: &mut Vec<u8>) {
+        values.iter().for_each(|value| self.encode(value, out));
+    }
+
+    /// Decodes one value for each entry of `out`. Returns false if one is not canonical.
+    fn decode_all(&self, bytes: &[u8], out: &mut [Self::E]) -> bool {
+        bytes.chunks_exact(self.width()).zip(out).all(|(bytes, out)| self.decode(bytes).map(|value| *out = value).is_some())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -22,6 +35,29 @@ pub struct WideSum {
 
 impl SumBase for Residues<u64> {
     type Sum = WideSum;
+
+    fn encode_all(&self, values: &[u64], out: &mut Vec<u8>) {
+        if self.width() == 4 {
+            out.extend(values.iter().flat_map(|value| (*value as u32).to_le_bytes()));
+        } else {
+            values.iter().for_each(|value| self.encode(value, out));
+        }
+    }
+
+    fn decode_all(&self, bytes: &[u8], out: &mut [u64]) -> bool {
+        if self.width() != 4 {
+            return bytes
+                .chunks_exact(self.width())
+                .zip(out)
+                .all(|(bytes, out)| self.decode(bytes).map(|value| *out = value).is_some());
+        }
+        let mut invalid = false;
+        for (bytes, out) in bytes.as_chunks::<4>().0.iter().zip(out) {
+            *out = u32::from_le_bytes(*bytes).into();
+            invalid |= *out >= self.modulus;
+        }
+        !invalid
+    }
 
     fn one(&self) -> u64 {
         1
@@ -70,6 +106,16 @@ macro_rules! wide_sums {
                 let modulus = Uint::<$sum_bits, $sum_limbs>::from_limbs_slice(self.modulus.as_limbs());
                 let rest = Uint::<$sum_bits, $sum_limbs>::from_limbs(*sum) % modulus;
                 Uint::from_limbs_slice(&rest.as_limbs()[..$limbs])
+            }
+
+            // Reading a full number is faster than reading a part of one.
+            fn decode_all(&self, bytes: &[u8], out: &mut [Self::E]) -> bool {
+                let mut full = [0; $bits / 8];
+                bytes.chunks_exact(self.width()).zip(out).all(|(bytes, out)| {
+                    full[..bytes.len()].copy_from_slice(bytes);
+                    *out = Uint::from_le_bytes(full);
+                    *out < self.modulus
+                })
             }
         }
     )+};

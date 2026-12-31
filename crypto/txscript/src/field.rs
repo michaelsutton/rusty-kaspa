@@ -28,14 +28,14 @@ const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
 const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
 
 // Prices of a coefficient, a summed product, a reduced sum, a reduced product and an added coefficient.
-const REDUCE_LIMB_UNITS: [[u64; 3]; 5] = [[30, 4, 2], [30, 8, 6], [30, 120, 6], [59, 81, 13], [0, 10, 0]];
+const REDUCE_LIMB_UNITS: [[u64; 3]; 5] = [[30, 4, 2], [30, 8, 6], [30, 120, 6], [51, 81, 15], [20, 10, 0]];
 // One limb: moduli of up to 4 bytes, and of 5 to 8 bytes.
-const REDUCE_SHORT_UNITS: [u64; 5] = [24, 7, 200, 26, 10];
+const REDUCE_SHORT_UNITS: [u64; 5] = [24, 9, 200, 29, 10];
 const REDUCE_WORD_UNITS: [u64; 5] = [24, 10, 300, 45, 10];
-// Residues of 1 to 3 and 5 to 7 bytes need a slower copy.
-const REDUCE_PARTIAL_WORD_COEFFICIENT_UNITS: u64 = 55;
-const REDUCE_START_UNITS: u64 = 150;
-const REDUCE_CELL_UNITS: u64 = 30;
+// Added for each coefficient if the modulus does not fill its backend, which needs a slower copy.
+const REDUCE_PARTIAL_WIDTH_UNITS: u64 = 31;
+// The call, the start of a gate or a sum, and one cell.
+const REDUCE_FIXED_UNITS: [u64; 3] = [4_400, 150, 30];
 
 pub struct Field {
     math: ResidueTower,
@@ -82,28 +82,33 @@ impl Field {
     }
 
     /// The lower price of the two schedules, and whether it defers.
-    fn reduce_plan_units(&self, plan: &Reduction<'_>, zero_seeds: bool) -> (u64, bool) {
-        let units = |defer| self.math.reduce_counts(plan, zero_seeds, defer).map_or(u64::MAX, |counts| self.reduce_units(counts));
+    fn reduce_plan_units(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool) -> (u64, bool) {
+        let units =
+            |defer| self.math.reduce_counts(plan, zero_seeds, masked, defer).map_or(u64::MAX, |counts| self.reduce_units(counts));
         let (by_gates, deferred) = (units(false), units(true));
         (by_gates.min(deferred), deferred < by_gates)
     }
 
     fn reduce_units(&self, counts: ReduceCounts) -> u64 {
-        let mut prices = match self.limbs {
-            1 if self.width <= 4 => REDUCE_SHORT_UNITS.map(u128::from),
-            1 => REDUCE_WORD_UNITS.map(u128::from),
-            limbs => REDUCE_LIMB_UNITS.map(|numbers| price(numbers, limbs)),
-        };
-        if self.limbs == 1 && !matches!(self.width, 4 | 8) {
-            prices[0] = REDUCE_PARTIAL_WORD_COEFFICIENT_UNITS.into();
-        }
         let ReduceCounts { coefficients, products, sums, reduced_products, starts, cells, added } = counts;
-        let fixed = starts.saturating_mul(REDUCE_START_UNITS.into()).saturating_add(cells.saturating_mul(REDUCE_CELL_UNITS.into()));
-        let units = [coefficients, products, sums, reduced_products, added]
+        let mut prices = match self.limbs {
+            1 if self.width <= 4 => REDUCE_SHORT_UNITS,
+            1 => REDUCE_WORD_UNITS,
+            limbs => REDUCE_LIMB_UNITS.map(|[constant, linear, square]| constant + (linear + square * limbs) * limbs),
+        };
+        if self.width != 4 && !BACKEND_BYTE_WIDTHS.contains(&self.width) {
+            prices[0] += REDUCE_PARTIAL_WIDTH_UNITS;
+        }
+        // Only a quadratic first level is multiplied without recursion. With more limbs, the products take most of the time.
+        if self.limbs == 1 && self.math.width_at_level(1).is_some_and(|width| width != 2 * self.width) {
+            prices[3] *= 2;
+        }
+        let [call, start, cell] = REDUCE_FIXED_UNITS;
+        let fixed = call.saturating_add(starts.saturating_mul(start)).saturating_add(cells.saturating_mul(cell));
+        [coefficients, products, sums, reduced_products, added]
             .into_iter()
             .zip(prices)
-            .fold(fixed, |units, (count, price)| units.saturating_add(count.saturating_mul(price)));
-        u64::try_from(units).unwrap_or(u64::MAX)
+            .fold(fixed, |units, (count, price)| units.saturating_add(count.saturating_mul(price)))
     }
 
     /// Computes the definition charge from the encoded lengths before validation.
@@ -389,6 +394,7 @@ mod tests {
 
     #[test]
     fn matches_risc0_baby_bear_extension() {
+        use kaspa_field_tower::{Gate, InputMode};
         use risc0_core::field::baby_bear::{Elem, ExtElem, P as BP};
         let enc = |x: &ExtElem| x.elems().iter().flat_map(|e| e.as_u32().to_le_bytes()).collect::<Vec<u8>>();
         let mut f = Field::define(&BP.to_le_bytes(), &[vec![4u8], (BP - 11).to_le_bytes().to_vec(), vec![0; 12]].concat()).unwrap();
@@ -406,6 +412,17 @@ mod tests {
             assert_eq!(f.apply(FieldOp::Add, &enc(&a), &enc(&b)).unwrap(), enc(&(a + b)));
             assert_eq!(f.apply(FieldOp::Sub, &enc(&a), &enc(&b)).unwrap(), enc(&(a - b)));
             assert_eq!(f.apply(FieldOp::Mul, &enc(&a), &enc(&b)).unwrap(), enc(&(a * b)));
+        }
+        let gates = [(FieldOp::Mul, 1, 2), (FieldOp::Add, 0, 3)].map(|(op, lhs, rhs)| Gate { op, lhs, rhs });
+        for cols in [1u16, 2, 15, 16, 100, 600] {
+            let pairs: Vec<_> = (0..cols).map(|_| (random(), random())).collect();
+            let sum = pairs.iter().fold(ExtElem::from_fp(Elem::new(0)), |sum, (a, b)| sum + *a * *b);
+            let x: Vec<u8> = pairs.iter().flat_map(|(a, _)| enc(a)).collect();
+            let y: Vec<u8> = pairs.iter().flat_map(|(_, b)| enc(b)).collect();
+            let plan = Reduction { rows: 1, cols, levels: [1; 3], modes: [InputMode::Matrix; 2], reverse: false, gates: &gates };
+            for defer in [false, true] {
+                assert_eq!(f.math.reduce(&plan, &[], &x, &y, &[], defer).unwrap(), enc(&sum));
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 //! result is the same as one gate at a time.
 
 use super::{
-    Base, FieldOp, InputMode, Reduction, SumBase, Terms, Tower, TowerError,
+    Base, FieldOp, InputMode, MAX_DEGREE, Reduction, SumBase, Terms, Tower, TowerError,
     reduce::{CHUNK, Operand},
     reduction_index,
 };
@@ -11,29 +11,35 @@ use alloc::{vec, vec::Vec};
 
 const INPUTS: usize = 3;
 const REGISTERS: usize = INPUTS + 16;
+/// Every level at least doubles the degree.
+const MAX_LEVELS: usize = MAX_DEGREE.ilog2() as usize;
+
+// The script price depends on `CHUNK`, on these constants, on `power_count` and on the choice between the schedules.
+// Changing any of them is a consensus change.
 
 /// Plans with fewer columns run one gate at a time, which is faster for them.
 const MIN_COLUMNS: u16 = 16;
 
-const SETUP_STARTS: u128 = 8;
+/// The cost of preparing a deferred reduction, in starts.
+const SETUP_STARTS: u64 = 16;
 
-/// The work of a reduction in base ring operations, as if every column were active.
+/// The work of a reduction in base ring operations, as if every column were active. The script price is computed from it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReduceCounts {
-    /// Coefficients decoded from the operands or encoded into the result.
-    pub coefficients: u128,
+    /// Coefficients decoded from the operands, moved with their column, or encoded into the result.
+    pub coefficients: u64,
     /// Products added to a sum.
-    pub products: u128,
+    pub products: u64,
     /// Sums reduced to a coefficient and added to the result.
-    pub sums: u128,
+    pub sums: u64,
     /// Products that are reduced one at a time.
-    pub reduced_products: u128,
+    pub reduced_products: u64,
     /// Times that a gate or a sum starts on a block of cells.
-    pub starts: u128,
-    /// Cells in which a gate is evaluated.
-    pub cells: u128,
+    pub starts: u64,
+    /// Cells in which a gate is evaluated, and cells and mask bytes that are visited to select or reverse the columns.
+    pub cells: u64,
     /// Coefficients added or subtracted one at a time.
-    pub added: u128,
+    pub added: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +70,7 @@ impl Expansion<'_> {
         (gate.op, usize::from(gate.lhs), usize::from(gate.rhs))
     }
 
+    /// Collects the terms from the result back to the state. The state may be added, or multiplied once by a scalar.
     fn follow(&mut self, register: usize, negative: bool) -> Option<()> {
         if register == 0 {
             return (!negative).then_some(());
@@ -88,13 +95,17 @@ impl Expansion<'_> {
     }
 }
 
+/// The columns between two products with the state. The powers of x are shared by the rows, so this balances both.
 fn power_count(n: usize, m: usize) -> usize {
     (n * m).isqrt().clamp(1, n)
 }
 
+/// Places of the coefficients of an unreduced product, which has 2k - 1 parts at each level.
 struct Slots {
     depth: usize,
+    /// Coefficients of an element.
     short: usize,
+    /// Coefficients of a product.
     span: usize,
     slots: Vec<usize>,
 }
@@ -122,29 +133,24 @@ struct Group<S> {
 }
 
 impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
+    fn decode_all(&self, bytes: &[u8], out: &mut [E]) -> Result<(), TowerError> {
+        if self.base.decode_all(bytes, out) { Ok(()) } else { Err(TowerError::NonCanonicalElement) }
+    }
+
     fn degree_at(&self, level: usize) -> usize {
         if level == 0 { 1 } else { self.index[level - 1].degree }
     }
 
-    fn products_at(&self, level: usize) -> u128 {
-        if level == 0 { 1 } else { self.index[level - 1].products }
-    }
-
-    fn mixed_products(&self, a: usize, b: usize) -> u128 {
-        let (low, high) = (a.min(b), a.max(b));
-        self.products_at(low) * (self.degree_at(high) / self.degree_at(low)) as u128
-    }
-
-    /// The length of an unreduced product and the base products that reduce it.
-    fn unreduced(&self, level: usize) -> (u128, u128) {
-        let (mut span, mut reductions, mut products) = (1, 0, 1);
-        for ((k, terms), index) in self.levels[..level].iter().zip(&self.index) {
-            let rows = (2 * k - 1) as u128;
-            reductions = rows * reductions + ((k - 1) * terms.len()) as u128 * products;
-            products = index.products;
-            span *= rows;
+    /// The length of an unreduced product at each level, the base products that reduce it, and those of a reduced product.
+    fn product_counts(&self) -> [[u64; 3]; MAX_LEVELS + 1] {
+        let mut counts = [[1, 0, 1]; MAX_LEVELS + 1];
+        for (i, (k, terms)) in self.levels.iter().enumerate() {
+            let [span, reductions, products] = counts[i];
+            let (k, terms) = (*k as u64, terms.len() as u64);
+            let rows = 2 * k - 1;
+            counts[i + 1] = [rows * span, rows * reductions + (k - 1) * terms * products, (k * k + (k - 1) * terms) * products];
         }
-        (span, reductions)
+        counts
     }
 
     fn register_levels(plan: &Reduction<'_>) -> [usize; REGISTERS] {
@@ -202,11 +208,12 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         Some(Linear { factor, terms, needed, levels: Self::register_levels(plan) })
     }
 
-    /// Counts the work for any mask. None if the plan cannot be deferred.
-    pub(super) fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, defer: bool) -> Option<ReduceCounts> {
-        let (m, n) = (u128::from(plan.rows), u128::from(plan.cols));
+    /// Counts the work of a valid plan. `masked` tells whether there is a mask, whatever its value. None if the plan cannot be
+    /// deferred.
+    pub(super) fn reduce_counts(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool, defer: bool) -> Option<ReduceCounts> {
+        let (m, n) = (u64::from(plan.rows), u64::from(plan.cols));
         let cells = m * n;
-        let degree = |level: usize| self.degree_at(level) as u128;
+        let degree = |level: usize| self.degree_at(level) as u64;
         let size = |mode, level: u8| {
             degree(level.into())
                 * match mode {
@@ -217,16 +224,19 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                 }
         };
         let [state, a, b] = plan.levels;
+        let product_counts = self.product_counts();
+        let products_at = |level: usize| product_counts[level][2];
+        let mixed_products = |a: usize, b: usize| products_at(a.min(b)) * (degree(a.max(b)) / degree(a.min(b)));
         let results = m * degree(state.into());
         let mut counts = ReduceCounts {
             coefficients: size(plan.modes[0], a) + size(plan.modes[1], b) + if zero_seeds { results } else { 2 * results },
             ..Default::default()
         };
         let linear = if defer { Some(self.linear(plan)?) } else { None };
-        let powers = power_count(plan.cols.into(), plan.rows.into()) as u128;
+        let powers = power_count(plan.cols.into(), plan.rows.into()) as u64;
         let blocks = match &linear {
-            None => n * m.div_ceil(CHUNK as u128),
-            Some(Linear { factor: None, .. }) => m * n.div_ceil(CHUNK as u128),
+            None => n * m.div_ceil(CHUNK as u64),
+            Some(Linear { factor: None, .. }) => m * n.div_ceil(CHUNK as u64),
             Some(_) => m * n.div_ceil(powers),
         };
         let levels = Self::register_levels(plan);
@@ -240,41 +250,51 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
             match gate.op {
                 FieldOp::Add | FieldOp::Sub => counts.added += cells * degree(levels[register]),
                 FieldOp::Mul => {
-                    counts.reduced_products +=
-                        cells * self.mixed_products(levels[usize::from(gate.lhs)], levels[usize::from(gate.rhs)])
+                    counts.reduced_products += cells * mixed_products(levels[usize::from(gate.lhs)], levels[usize::from(gate.rhs)])
                 }
             }
         }
         let Some(linear) = linear else { return Some(counts) };
         counts.starts += SETUP_STARTS;
+        if masked {
+            counts.cells += n.div_ceil(8);
+        }
+        if masked || linear.reverses(plan) {
+            let selected = plan.modes.into_iter().zip([a, b]).filter(|(mode, _)| mode.has_columns());
+            counts.cells += n * u64::from(selected.clone().count() > 0);
+            for (mode, level) in selected {
+                counts.coefficients += size(mode, level);
+                counts.cells += size(mode, 0);
+            }
+        }
 
-        let sum = |counts: &mut ReduceCounts, times: u128, a: usize, b: usize, new_sum: bool| {
+        let sum = |counts: &mut ReduceCounts, times: u64, a: usize, b: usize, new_sum: bool| {
             counts.starts += blocks;
             counts.products += cells * degree(a) * degree(b);
             if new_sum {
-                let (span, reductions) = self.unreduced(a.min(b));
+                let [span, reductions, _] = product_counts[a.min(b)];
                 let parts = times * (degree(a.max(b)) / degree(a.min(b)));
                 counts.sums += parts * span;
                 counts.reduced_products += parts * reductions;
             }
         };
         let Some(factor) = linear.factor else {
-            let mut groups = Vec::new();
-            for term in &linear.terms {
-                let group = (term.negative, linear.term_levels(term));
-                sum(&mut counts, m, group.1[0], group.1[1], !groups.contains(&group));
-                groups.push(group);
+            let group = |term: &Term| (term.negative, linear.term_levels(term));
+            for (i, term) in linear.terms.iter().enumerate() {
+                let [a, b] = linear.term_levels(term);
+                let new_sum = linear.terms[..i].iter().all(|other| group(other) != group(term));
+                sum(&mut counts, m, a, b, new_sum);
             }
             return Some(counts);
         };
         let x = levels[factor];
-        counts.reduced_products += (powers - 1) * self.products_at(x) + blocks * self.mixed_products(x, levels[0]);
+        counts.reduced_products += (powers - 1) * products_at(x) + blocks * mixed_products(x, levels[0]);
         counts.starts += blocks;
         if let Some(tail) = linear.tail_level() {
             if !linear.has_plain_tail() {
-                counts.starts += blocks * linear.terms.len() as u128;
-                counts.cells += cells * linear.terms.len() as u128;
-                counts.added += cells * linear.terms.len() as u128 * degree(tail);
+                counts.starts += blocks * linear.terms.len() as u64;
+                counts.cells += cells * linear.terms.len() as u64;
+                counts.added += cells * linear.terms.len() as u64 * degree(tail);
             }
             sum(&mut counts, blocks, x, tail, true);
         }
@@ -294,35 +314,31 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
         let state_degree = degrees[0];
         let mut states = vec![self.base.zero(); rows * state_degree];
         if !seeds.is_empty() {
-            Self::decode(&self.base, self.width, seeds, &mut states)?;
+            self.decode_all(seeds, &mut states)?;
         }
         let mut decoded = [Vec::new(), Vec::new()];
         for (elements, bytes) in decoded.iter_mut().zip(inputs) {
             elements.resize(bytes.len() / self.width, self.base.zero());
-            Self::decode(&self.base, self.width, bytes, elements)?;
+            self.decode_all(bytes, elements)?;
         }
 
         let mut columns = all_columns;
-        if !mask.is_empty() || (plan.reverse && linear.factor.is_some()) {
-            let mut order: Vec<usize> =
-                (0..all_columns).filter(|column| mask.is_empty() || mask[column / 8] >> (column % 8) & 1 == 1).collect();
-            if plan.reverse {
-                order.reverse();
-            }
-            columns = order.len();
-            for (i, elements) in decoded.iter_mut().enumerate() {
-                if matches!(plan.modes[i], InputMode::Matrix | InputMode::Vector) {
-                    let degree = degrees[i + 1];
-                    let mut kept = Vec::with_capacity(elements.len() / all_columns * columns);
-                    for row in elements.chunks_exact(all_columns * degree) {
-                        order.iter().for_each(|column| kept.extend_from_slice(&row[column * degree..(column + 1) * degree]));
-                    }
-                    *elements = kept;
-                }
-            }
+        if !mask.is_empty() {
+            columns = mask.iter().map(|byte| byte.count_ones() as usize).sum();
         }
         if columns == 0 {
-            return Ok(Self::encode(&self.base, &states, states.len() * self.width));
+            let mut out = Vec::with_capacity(states.len() * self.width);
+            self.base.encode_all(&states, &mut out);
+            return Ok(out);
+        }
+        if (!mask.is_empty() || linear.reverses(plan)) && plan.modes.iter().any(|mode| mode.has_columns()) {
+            let mut order = active_columns(all_columns, mask);
+            if linear.reverses(plan) {
+                order.reverse();
+            }
+            for (i, elements) in decoded.iter_mut().enumerate().filter(|(i, _)| plan.modes[*i].has_columns()) {
+                *elements = select(elements, degrees[i + 1], all_columns, &order);
+            }
         }
 
         // Taken from the plan, not from the active columns, so that a mask cannot add work to the counted one.
@@ -365,7 +381,7 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                     if linear.needed[register] {
                         let mut out = core::mem::take(&mut cells.results[register]);
                         let [x, y] = [gate.lhs, gate.rhs].map(|register| cells.view(linear, register.into(), row, start));
-                        self.apply_gate(gate.op, count, x, y, &mut out);
+                        self.apply_gate(gate.op, count, x, y, &mut out[..count * degrees[register]]);
                         cells.results[register] = out;
                     }
                 }
@@ -388,24 +404,25 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                     let (power, weights) = powers[(step - count) * degree..].split_at(degree);
                     Self::mul(base, levels, linear.levels[factor], power, state, &mut result[..state_degree], scratch);
                     state.clone_from_slice(&result[..state_degree]);
-                    if let [group] = term_groups[..] {
-                        let group = &mut groups[group];
+                    if let Some(level) = tail_level {
                         let values = if linear.has_plain_tail() {
                             cells.view(linear, linear.terms[0].lhs, row, start)
                         } else {
                             cells.sum_terms(base, linear, (row, start, count), tail_degree, &mut tail);
-                            Operand { elements: &tail, stride: tail_degree, degree: tail_degree, level: 0 }
+                            Operand { elements: &tail, stride: tail_degree, degree: tail_degree, level }
                         };
-                        let weights = Operand { elements: weights, stride: degree, degree, level: 0 };
+                        let weights = Operand { elements: weights, stride: degree, degree, level: linear.levels[factor] };
+                        let group = &mut groups[0];
                         group.add(base, count, weights, values);
                         Self::finish(base, levels, group, state, result, scratch);
                     }
                 } else {
-                    for (term, &group) in linear.terms.iter().zip(&term_groups) {
+                    for (i, term) in linear.terms.iter().enumerate() {
                         let rhs = term.rhs.map_or(Operand { elements: &one, stride: 0, degree: 1, level: 0 }, |register| {
                             cells.view(linear, register, row, start)
                         });
-                        groups[group].add(base, count, cells.view(linear, term.lhs, row, start), rhs);
+                        let lhs = cells.view(linear, term.lhs, row, start);
+                        groups[term_groups[i]].add(base, count, lhs, rhs);
                     }
                 }
                 (start, end) = (end, (end + step).min(columns));
@@ -415,7 +432,9 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
                 groups.iter_mut().for_each(|group| Self::finish(base, levels, group, state, result, scratch));
             }
         }
-        Ok(Self::encode(&self.base, &states, states.len() * self.width))
+        let mut out = Vec::with_capacity(states.len() * self.width);
+        self.base.encode_all(&states, &mut out);
+        Ok(out)
     }
 
     fn finish(
@@ -465,10 +484,39 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
     }
 }
 
+fn active_columns(columns: usize, mask: &[u8]) -> Vec<usize> {
+    let (mut active, mut count) = (vec![0; columns], 0);
+    // No branch on the mask, so that its value does not change the time.
+    for column in 0..columns {
+        active[count] = column;
+        count += if mask.is_empty() { 1 } else { usize::from(mask[column / 8] >> (column % 8) & 1) };
+    }
+    active.truncate(count);
+    active
+}
+
+/// The given columns of every row.
+fn select<E: Clone>(elements: &[E], degree: usize, columns: usize, order: &[usize]) -> Vec<E> {
+    let mut selected = Vec::with_capacity(elements.len() / columns * order.len());
+    for row in elements.chunks_exact(columns * degree) {
+        if degree == 1 {
+            selected.extend(order.iter().map(|column| row[*column].clone()));
+        } else {
+            order.iter().for_each(|column| selected.extend_from_slice(&row[column * degree..][..degree]));
+        }
+    }
+    selected
+}
+
 impl Linear {
     #[cfg(test)]
     pub(super) fn has_factor(&self) -> bool {
         self.factor.is_some()
+    }
+
+    /// Without a factor, the order of the columns does not matter.
+    fn reverses(&self, plan: &Reduction<'_>) -> bool {
+        plan.reverse && self.factor.is_some()
     }
 
     fn term_levels(&self, term: &Term) -> [usize; 2] {
@@ -656,12 +704,12 @@ mod tests {
             counter.set(0);
         }
         tower.reduce(plan, seeds, a, b, mask, defer).unwrap();
-        let Some(counts) = tower.reduce_counts(plan, seeds.is_empty(), defer) else { return };
-        assert!(work.coded.get() <= counts.coefficients, "coefficients");
-        assert!(work.products.get() <= counts.products, "products");
-        assert!(work.sums.get() <= counts.sums, "sums");
-        assert!(work.reduced.get() <= counts.reduced_products, "reduced products");
-        assert!(work.added.get() <= counts.added + 2 * counts.sums, "additions");
+        let Some(counts) = tower.reduce_counts(plan, seeds.is_empty(), !mask.is_empty(), defer) else { return };
+        assert!(work.coded.get() <= counts.coefficients.into(), "coefficients");
+        assert!(work.products.get() <= counts.products.into(), "products");
+        assert!(work.sums.get() <= counts.sums.into(), "sums");
+        assert!(work.reduced.get() <= counts.reduced_products.into(), "reduced products");
+        assert!(work.added.get() <= u128::from(counts.added + 2 * counts.sums), "additions");
     }
 
     #[test]
@@ -684,6 +732,39 @@ mod tests {
         }
     }
 
+    /// Every gate in every active cell as a separate operation.
+    fn one_by_one(tower: &mut ResidueTower, plan: &Reduction<'_>, seeds: &[u8], a: &[u8], b: &[u8], mask: &[u8]) -> Vec<u8> {
+        let (cols, widths) = (usize::from(plan.cols), plan.levels.map(|level| tower.width_at_level(level).unwrap()));
+        let mut out = vec![];
+        for row in 0..usize::from(plan.rows) {
+            let mut state = seeds.get(row * widths[0]..(row + 1) * widths[0]).map_or(vec![0; widths[0]], <[u8]>::to_vec);
+            for step in 0..cols {
+                let col = if plan.reverse { cols - 1 - step } else { step };
+                if !mask.is_empty() && mask[col / 8] >> (col % 8) & 1 == 0 {
+                    continue;
+                }
+                let input = |i: usize, bytes: &[u8]| {
+                    let cell = match plan.modes[i] {
+                        InputMode::Matrix => row * cols + col,
+                        InputMode::Vector => col,
+                        InputMode::Scalar => 0,
+                        InputMode::Absent => return vec![],
+                    };
+                    bytes[cell * widths[i + 1]..][..widths[i + 1]].to_vec()
+                };
+                let mut registers = vec![state, input(0, a), input(1, b)];
+                for gate in plan.gates {
+                    let [lhs, rhs] = [gate.lhs, gate.rhs].map(|register| &registers[usize::from(register)]);
+                    let result = tower.apply(gate.op, lhs, rhs).unwrap();
+                    registers.push(result);
+                }
+                state = registers.pop().unwrap();
+            }
+            out.extend(state);
+        }
+        out
+    }
+
     #[test]
     fn schedules_match_gates() {
         use InputMode::*;
@@ -703,6 +784,7 @@ mod tests {
             vec![0xff, 0xff, 0xff, 0x7f],
             vec![1, 0, 0, 0x78],
             vec![1, 0, 0, 0x7f],
+            vec![3, 0, 0, 1],
             vec![1, 0, 1],
             vec![0xfe],
             vec![0xff; 4],
@@ -714,10 +796,14 @@ mod tests {
             for (desc, top) in [
                 ([&[2][..], &e(&p, &[2, 0]), &[2], &e(&p, &[2, 1, 0, 0])].concat(), 2usize),
                 ([&[3][..], &e(&p, &[1, 5, 3]), &[2], &e(&p, &[1, 0, 2, 0, 3, 0])].concat(), 2),
+                ([&[3][..], &e(&p, &[5, 0, 0]), &[2], &e(&p, &[3, 0, 0, 0, 0, 0])].concat(), 2),
+                ([&[3][..], &e(&p, &[7, 0, 0]), &[2], &e(&p, &[1, 2, 3, 0, 0, 0])].concat(), 2),
+                ([&[2][..], &e(&p, &[0, 0]), &[2], &e(&p, &[0, 0, 0, 0])].concat(), 2),
+                ([&[2][..], &e(&p, &[2, 0]), &[2], &e(&p, &[1, 1, 0, 0]), &[2], &e(&p, &[0, 0, 1, 0, 0, 0, 0, 0])].concat(), 3),
                 (vec![], 0),
             ] {
                 let mut tower = ResidueTower::define(&p, &desc).unwrap();
-                for case in 0..1500 {
+                for case in 0..1000 {
                     let modes = [Matrix, Vector, Scalar, Absent];
                     let (gates, a, b) = match case % 5 {
                         0 => (vec![(Mul, 1, 2), (Add, 0, 3)], modes[rng.below(3)], modes[rng.below(3)]),
@@ -744,7 +830,7 @@ mod tests {
                         1..=3 => 1 + rng.below(15),
                         _ => 16 + rng.below(30),
                     };
-                    let rows = 1 + rng.below(4);
+                    let rows = if cols < 20 && rng.below(40) == 0 { 257 + rng.below(20) } else { 1 + rng.below(4) };
                     let la = rng.below(top + 1);
                     let lb = if b == Absent { 0 } else { rng.below(top + 1) };
                     let ls = la.max(lb) + rng.below(top + 1 - la.max(lb));
@@ -792,6 +878,11 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(actual, expected, "{p:?} {text:?} {rows}x{cols} levels {:?}", plan.levels);
+                    if let Ok(expected) = &expected
+                        && rows * cols * gates.len() < 60
+                    {
+                        assert_eq!(*expected, one_by_one(&mut tower, &plan, &seeds, &a, &b, &mask), "{p:?} {text:?}");
+                    }
                     if expected.is_ok() && p.len() <= 8 {
                         for defer in [false, true] {
                             check_work(&p, &desc, &plan, [&seeds, &a, &b, &mask], defer);

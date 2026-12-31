@@ -47,24 +47,29 @@ Linux x86-64, Intel Core Ultra 9 285, Rust 1.95.0, pinned to one performance cor
 
 ## OpFieldReduce
 
-A reduction pays 4,500 units, one for each byte of its plan, and the steps in [`ReduceCounts`](../src/linear.rs). The engine prices one gate at a time and, if the plan is linear in its state, deferred reductions. It charges the lower price and runs that schedule.
+A reduction pays for the steps in [`ReduceCounts`](../src/linear.rs) and one unit for each byte of its plan. The engine prices one gate at a time and, if the plan is linear in its state and has at least 16 columns, deferred reductions. It charges the lower price and runs that schedule. The price depends on the plan, on the field, and on whether there is a mask and whether the seeds are empty. It does not depend on values or on the bits of the mask.
 
 | Step | Up to 4 bytes | 5 to 8 bytes | L limbs |
 | --- | ---: | ---: | --- |
-| Coefficient | 24 | 24 | 30 + 4L + 2L² |
-| Product added to a sum | 7 | 10 | 30 + 8L + 6L² |
+| Call | 4,500 | 4,500 | 4,500 |
+| Coefficient decoded, encoded or moved | 24 | 24 | 30 + 4L + 2L² |
+| Product added to a sum | 9 | 10 | 30 + 8L + 6L² |
 | Sum reduced | 200 | 300 | 30 + 120L + 6L² |
-| Product reduced | 26 | 45 | 59 + 81L + 13L² |
-| Coefficient added | 10 | 10 | 10L |
-| Start of a gate on up to 256 cells | 150 | 150 | 150 |
-| Gate in one cell | 30 | 30 | 30 |
+| Product reduced | 29 | 45 | 51 + 81L + 15L² |
+| Coefficient added | 10 | 10 | 20 + 10L |
+| Start of a gate or a sum on up to 256 cells | 150 | 150 | 150 |
+| Cell visited | 30 | 30 | 30 |
 
-Moduli of 1 to 3 or 5 to 7 bytes pay 55 for a coefficient. [ReductionPrice.lean](ReductionPrice.lean) proves that a plan that reads its inputs is cheaper than the separate opcodes from six gates on, and that a mask cannot raise the work above the charge.
+- A deferred reduction pays for 16 starts in addition.
+- With a mask or in reverse order, a deferred reduction also pays for finding the columns and for moving the cells of each matrix or vector. Reversing a plan without a factor needs neither.
+- A modulus that does not fill its backend, such as one of 1 to 3, 5 to 7 or 48 bytes, pays 31 more for each coefficient.
+- On moduli of up to 8 bytes, a reduced product costs twice as much if the first level is not quadratic, because only quadratic levels are multiplied without recursion.
 
-[reduce_pricing.rs](../../txscript/tests/reduce_pricing.rs) measured 1,458 cases on a shared Intel Xeon at 2.6 GHz. The lowest margin over Schnorr was 1.92× and 3 cases were below 2×. A busier run reached 1.48× and 30 cases, so please repeat this on the reference machine.
+[ReductionPrice.lean](ReductionPrice.lean) proves that a plan that reads its inputs is cheaper than the separate opcodes from six gate evaluations on, that is rows × columns × gates. Smaller plans can cost more than before, by up to 4,400 units, because of the price of a call. [`prices_are_fixed`](../../txscript/tests/field_reduce.rs) pins the charges.
 
-| STWO replay | Transactions | Compute mass | Transient mass |
+[reduce_pricing.rs](../../txscript/tests/reduce_pricing.rs) measures the margin over one Schnorr check, with random values and masks, reversed orders and up to 65,528 columns. In 8,997 cases on a shared Intel Xeon at 2.6 GHz, the lowest margin was 1.83× and the median 3.61×. 78 were below 2×. The lowest are products of 16-byte moduli in towers whose first level is not quadratic. A second run over larger towers of that kind reached 1.70× at 32 bytes, and 1.60× if a relation is zero. The separate multiplication reached 1.79× there. Please repeat this on the reference machine.
+
+| STWO replay, 70 queries, blowup 2 | Transactions | Compute mass | Transient mass |
 | --- | ---: | ---: | ---: |
-| 70 queries, blowup 2, earlier prices | 17 | 5,800,457 | 5,547,548 |
-| The same scripts at these prices | 17 | 3,635,357 | 5,547,548 |
-| 15 queries, blowup 2^7, with a separate `OpGather` | 1 | 476,043 | 870,292 |
+| Earlier prices | 17 | 5,800,457 | 5,547,548 |
+| The same scripts at these prices | 17 | 3,665,957 | 5,547,548 |

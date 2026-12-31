@@ -1,8 +1,10 @@
 #![allow(clippy::arithmetic_side_effects)]
 //! Measures the price of OpFieldReduce against one Schnorr check at 100,000 script units.
+//! `BYTES` selects the widths of the modulus, and `SHOW` sets how many of the lowest margins are printed.
 
 use kaspa_consensus_core::{hashing::sighash::SigHashReusedValuesUnsync, mass::ScriptUnits, tx::PopulatedTransaction};
 use kaspa_txscript::{TxScriptEngine, caches::Cache, opcodes::codes::*, script_builder::ScriptBuilder};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{hint::black_box, time::Instant};
 
 const MATRIX: u8 = 0;
@@ -11,7 +13,9 @@ const SCALAR: u8 = 2;
 const ABSENT: u8 = 3;
 
 type Shape = (&'static str, u8, u8, &'static [[u8; 3]]);
-const SHAPES: [Shape; 6] = [
+const SHAPES: [Shape; 8] = [
+    ("s*x", SCALAR, ABSENT, &[[2, 0, 1]]),
+    ("s - a + b - s + ...", MATRIX, MATRIX, &[[1, 0, 1], [0, 3, 2], [1, 4, 0], [0, 5, 0], [1, 6, 1], [0, 7, 2]]),
     ("s + a*b", MATRIX, VECTOR, &[[2, 1, 2], [0, 0, 3]]),
     ("s*x + b", SCALAR, MATRIX, &[[2, 0, 1], [0, 3, 2]]),
     ("s*a", MATRIX, ABSENT, &[[2, 0, 1]]),
@@ -39,6 +43,12 @@ const SHAPES: [Shape; 6] = [
     ),
 ];
 
+/// Degrees of the levels.
+const SPLITS: [&[usize]; 10] = [&[2; 4], &[3, 3], &[5, 5], &[2, 8], &[2], &[3], &[4], &[2, 2], &[3, 2], &[2, 3]];
+
+const MASKED: u8 = 0x10;
+const REVERSE: u8 = 0x20;
+
 fn fastest(mut run: impl FnMut()) -> f64 {
     let start = Instant::now();
     run();
@@ -58,38 +68,49 @@ fn schnorr() -> f64 {
     fastest(|| signature.verify(black_box(&message), black_box(&key)).unwrap())
 }
 
-fn tower(p: &[u8], top: usize) -> Vec<u8> {
+/// Binomial levels of the given degrees.
+fn tower(p: &[u8], split: &[usize]) -> Vec<u8> {
     let (mut out, mut degree) = (vec![], 1);
-    while degree < top {
-        let mut relation = vec![0; 2 * degree * p.len()];
-        relation[0] = 2;
+    for &k in split {
+        let mut relation = vec![0; k * degree * p.len()];
+        relation[0] = 5;
         if degree > 1 {
             relation[(degree / 2) * p.len()] = 1;
         }
-        out.push(2);
+        out.push(k as u8);
         out.extend(relation);
-        degree *= 2;
+        degree *= k;
     }
     out
 }
 
-fn measure(p: &[u8], shape: &Shape, [ds, da, db]: [usize; 3], n: usize, m: usize) -> (u64, f64) {
+fn degree(split: &[usize], level: u8) -> usize {
+    split[..usize::from(level)].iter().product()
+}
+
+fn measure(p: &[u8], shape: &Shape, split: &[usize], levels: [u8; 3], (n, m, select): (usize, usize, u8)) -> (u64, f64) {
     let (_, a_mode, b_mode, gates) = *shape;
-    let level = |degree: usize| degree.ilog2() as u8;
-    let elements = |mode: u8, degree: usize| {
+    let [ds, da, db] = levels.map(|level| degree(split, level));
+    // Random values and masks, because repeated ones let the processor predict every branch.
+    let mut rng = StdRng::seed_from_u64(1);
+    let mut elements = |mode: u8, degree: usize| {
         let count = [n * m, n, 1, 0][usize::from(mode)];
-        let mut largest = p.to_vec();
-        largest[0] -= 2;
-        largest.repeat(count * degree)
+        let mut bytes: Vec<u8> = (0..count * degree * p.len()).map(|_| rng.r#gen()).collect();
+        bytes.chunks_exact_mut(p.len()).for_each(|value| value[p.len() - 1] %= p[p.len() - 1]);
+        bytes
     };
+    let mask: Vec<u8> =
+        if select & MASKED == 0 { vec![] } else { (0..n.div_ceil(8)).map(|i| (0x9e37_79b9u32 >> (i % 24)) as u8).collect() };
+    assert!(mask.is_empty() || n % 8 == 0);
     let mut plan = [(m as u16).to_le_bytes(), (n as u16).to_le_bytes()].concat();
-    plan.extend([level(ds), level(da), if b_mode == ABSENT { 0 } else { level(db) }, a_mode | b_mode << 2]);
+    plan.extend([levels[0], levels[1], if b_mode == ABSENT { 0 } else { levels[2] }, a_mode | b_mode << 2 | select]);
     plan.extend(gates.iter().flatten());
     let seeds = p.iter().map(|_| 1).collect::<Vec<u8>>().repeat(m * ds);
+    let inputs = [seeds, elements(a_mode, da), elements(b_mode, db), mask, plan];
     let script = |call: &[u8]| {
         let mut script = ScriptBuilder::new();
-        script.add_data(p).unwrap().add_data(&tower(p, ds)).unwrap().add_op(OpFieldDefine).unwrap();
-        for input in [&seeds, &elements(a_mode, da), &elements(b_mode, db), &vec![], &plan] {
+        script.add_data(p).unwrap().add_data(&tower(p, split)).unwrap().add_op(OpFieldDefine).unwrap();
+        for input in &inputs {
             script.add_data(input).unwrap();
         }
         for _ in 0..CALLS {
@@ -121,14 +142,31 @@ fn measure(p: &[u8], shape: &Shape, [ds, da, db]: [usize; 3], n: usize, m: usize
 #[test]
 #[ignore = "timing"]
 fn margins() {
-    let widths = std::env::var("BYTES").unwrap_or("1,4,8,9,16,17,32,33,64".into());
+    let widths = std::env::var("BYTES").unwrap_or("1,4,7,8,15,16,31,32,48,64".into());
     let mut cases = vec![];
     for width in widths.split(',').map(|width| width.parse::<usize>().unwrap()) {
         for shape in &SHAPES {
-            for degrees in [[1, 1, 1], [4, 4, 1], [4, 1, 4], [4, 4, 4], [16, 16, 16]] {
-                for (n, m) in [(1, 1), (4, 1), (15, 1), (16, 1), (64, 1), (512, 1), (1, 16), (16, 16)] {
-                    if width * degrees[0] * degrees[1] * degrees[2] * n * m <= 60_000 {
-                        cases.push((width, shape, degrees, n, m, 0, f64::INFINITY));
+            for split in SPLITS {
+                if split.len() < 2 && width != 4 {
+                    continue;
+                }
+                let top = split.len() as u8;
+                for levels in [[0, 0, 0], [top, top, 0], [top, 0, top], [top, top, top]] {
+                    if levels[0] == 0 && split != [2; 2] || split.iter().product::<usize>() > 8 && levels != [top; 3] {
+                        continue;
+                    }
+                    let size = levels.iter().map(|level| degree(split, *level)).product::<usize>();
+                    for (n, m) in [(1, 1), (4, 1), (15, 1), (16, 1), (64, 1), (512, 1), (1, 16), (8, 15), (16, 16), (1, 300)] {
+                        if width * size * n * m <= 60_000 {
+                            cases.push((width, shape, split, levels, (n, m, 0), 0, f64::INFINITY));
+                        }
+                    }
+                    // The powers of a scalar need no columns, so their number has no other limit.
+                    let long = if shape.2 == ABSENT && shape.1 == SCALAR { 65_528 } else { 1_024 };
+                    for (n, select) in [(long, 0), (long, MASKED), (long, REVERSE), (64, MASKED), (64, REVERSE)] {
+                        if width * size * n <= 400_000 {
+                            cases.push((width, shape, split, levels, (n, 1, select), 0, f64::INFINITY));
+                        }
                     }
                 }
             }
@@ -138,19 +176,25 @@ fn margins() {
     let mut base = f64::INFINITY;
     for _ in 0..4 {
         base = base.min(schnorr());
-        for (width, shape, degrees, n, m, units, time) in &mut cases {
+        for (width, shape, split, levels, size, units, time) in &mut cases {
             let mut p = vec![0xff; *width];
             p[*width - 1] = 0x7f;
-            let (charge, sample) = measure(&p, shape, *degrees, *n, *m);
+            let (charge, sample) = measure(&p, shape, split, *levels, *size);
             (*units, *time) = (charge, time.min(sample));
         }
     }
     println!("schnorr {base:.0} ns");
     let mut results: Vec<_> = cases
         .iter()
-        .map(|(width, shape, degrees, n, m, units, time)| {
+        .map(|(width, shape, split, levels, (n, m, select), units, time)| {
             let margin = *units as f64 / 100_000.0 * base / time;
-            (margin, format!("{:16} {width:>3} bytes, degrees {degrees:?}, {m} x {n}: {units} units, {time:.0} ns", shape.0))
+            (
+                margin,
+                format!(
+                    "{:16} {width:>3} bytes, {split:?} at {levels:?}, {m} x {n}, flags {select:#x}: {units} units, {time:.0} ns",
+                    shape.0
+                ),
+            )
         })
         .collect();
     results.sort_by(|a, b| a.0.total_cmp(&b.0));

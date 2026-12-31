@@ -35,6 +35,29 @@ theorem zero_spec (backend : Residues U64) [NeZero backend.modulus.val] :
   rw [repr_val hz, Fin.val_zero]
   rfl
 
+/-- The subtraction also takes the modulus itself as `b`, which the addition needs. -/
+private theorem sub_word_spec (backend : Residues U64) (a b : U64) (ha : a.val < backend.modulus.val)
+    (hb : b.val ≤ backend.modulus.val) :
+    sub backend a b ⦃ result => result.val = if a.val < b.val then a.val + backend.modulus.val - b.val else a.val - b.val ⦄ := by
+  have size : UScalar.size UScalarTy.U64 = 2 ^ 64 := by simp [U64.size_eq]
+  have bound (x : U64) : x.val < 2 ^ 64 := by have := x.hSize; rwa [size] at this
+  have hp := bound backend.modulus
+  have := bound a
+  have := bound b
+  unfold sub
+  split
+  · next lt =>
+    have lt : a.val < b.val := lt
+    simp only [lift, Aeneas.Std.bind_ok]
+    rw [spec_ok, ite_eq_left lt, core.num.U64.wrapping_add_val_eq, core.num.U64.wrapping_sub_val_eq, size]
+    omega
+  · next ge =>
+    have ge : ¬a.val < b.val := ge
+    simp only [lift, Aeneas.Std.bind_ok]
+    rw [spec_ok, ite_eq_right ge, core.num.U64.wrapping_add_val_eq, core.num.U64.wrapping_sub_val_eq, size]
+    have zero : (0#u64).val = 0 := rfl
+    omega
+
 theorem add_spec (backend : Residues U64) [NeZero backend.modulus.val]
     (a b : U64) (ha : a.val < backend.modulus.val) (hb : b.val < backend.modulus.val) :
     add backend a b ⦃ result => result.val < backend.modulus.val ∧
@@ -43,50 +66,28 @@ theorem add_spec (backend : Residues U64) [NeZero backend.modulus.val]
   apply spec_bind (U64.sub_spec hb.le)
   intro gap hgap
   have hgap' := hgap.1
-  by_cases h : gap.val ≤ a.val
-  · rw [ite_eq_left (show a ≥ gap from h)]
-    apply spec_mono (U64.sub_spec h)
-    intro result hresult
-    have hr : result.val < backend.modulus.val := by have := hresult.1; omega
-    refine ⟨hr, Fin.ext ?_⟩
-    rw [repr_val hr, Fin.val_add, repr_val ha, repr_val hb, Nat.mod_eq_sub_mod (by omega),
-      Nat.mod_eq_of_lt (show a.val + b.val - backend.modulus.val < backend.modulus.val by omega)]
-    have := hresult.1
-    omega
-  · rw [ite_eq_right (show ¬ a ≥ gap from h)]
-    have hsum : a.val + b.val < backend.modulus.val := by omega
-    apply spec_mono (U64.add_spec (hsum.le.trans (word_bound backend.modulus)))
-    intro result hresult
-    have hr : result.val < backend.modulus.val := hresult ▸ hsum
-    exact ⟨hr, Fin.ext (by rw [repr_val hr, Fin.val_add, repr_val ha, repr_val hb,
-      Nat.mod_eq_of_lt hsum, hresult])⟩
+  apply spec_mono (sub_word_spec backend a gap ha (by omega))
+  intro result hresult
+  have hr : result.val < backend.modulus.val := by rw [hresult]; split <;> omega
+  refine ⟨hr, Fin.ext ?_⟩
+  rw [repr_val hr, Fin.val_add, repr_val ha, repr_val hb, hresult]
+  split
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]; omega
 
 theorem sub_spec (backend : Residues U64) [NeZero backend.modulus.val]
     (a b : U64) (ha : a.val < backend.modulus.val) (hb : b.val < backend.modulus.val) :
     sub backend a b ⦃ result => result.val < backend.modulus.val ∧
       repr backend.modulus.val result = repr backend.modulus.val a - repr backend.modulus.val b ⦄ := by
-  unfold sub
-  by_cases h : b.val ≤ a.val
-  · rw [ite_eq_left (show a ≥ b from h)]
-    apply spec_mono (U64.sub_spec h)
-    intro result hresult
-    have hr : result.val < backend.modulus.val := by have := hresult.1; omega
-    refine ⟨hr, Fin.ext ?_⟩
-    rw [repr_val hr, Fin.val_sub, repr_val ha, repr_val hb, hresult.1,
-      show backend.modulus.val - b.val + a.val = backend.modulus.val + (a.val - b.val) by omega,
-      Nat.add_mod_left, Nat.mod_eq_of_lt (show a.val - b.val < backend.modulus.val by omega)]
-  · rw [ite_eq_right (show ¬ a ≥ b from h)]
-    apply spec_bind (U64.sub_spec (show a.val ≤ b.val by omega))
-    intro delta hdelta
-    have hd := hdelta.1
-    apply spec_mono (U64.sub_spec (show delta.val ≤ backend.modulus.val by omega))
-    intro result hresult
-    have hr : result.val < backend.modulus.val := by have := hresult.1; omega
-    refine ⟨hr, Fin.ext ?_⟩
-    rw [repr_val hr, Fin.val_sub, repr_val ha, repr_val hb,
-      Nat.mod_eq_of_lt (show backend.modulus.val - b.val + a.val < backend.modulus.val by omega)]
-    have := hresult.1
-    omega
+  apply spec_mono (sub_word_spec backend a b ha hb.le)
+  intro result hresult
+  have hr : result.val < backend.modulus.val := by rw [hresult]; split <;> omega
+  refine ⟨hr, Fin.ext ?_⟩
+  rw [repr_val hr, Fin.val_sub, repr_val ha, repr_val hb, hresult]
+  split
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · rw [show backend.modulus.val - b.val + a.val = backend.modulus.val + (a.val - b.val) by omega,
+      Nat.add_mod_left, Nat.mod_eq_of_lt (by omega)]
 
 private theorem add_mul_result (backend : Residues U64) [NeZero backend.modulus.val]
     (sum a b result : U64) (hsum : sum.val < backend.modulus.val)

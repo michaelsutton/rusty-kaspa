@@ -1,6 +1,5 @@
 use crate::{Base, FieldOp, SumBase, Tower, TowerError};
-use alloc::vec::Vec;
-use core::ops::Range;
+use alloc::{vec, vec::Vec};
 
 const MAX_GATES: usize = 16;
 const INPUT_REGISTERS: usize = 3;
@@ -8,6 +7,10 @@ const MAX_REGISTERS: usize = INPUT_REGISTERS + MAX_GATES;
 
 /// Cells per gate, to stay in the cache.
 pub(super) const CHUNK: usize = 256;
+/// Long rows of a matrix are kept apart by a gap. Otherwise the cells of a column share a few cache sets if the length is a
+/// power of two.
+const LONG_ROW: usize = 512;
+const ROW_GAP: usize = 8;
 
 /// Shape of an encoded stream operand.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -20,6 +23,12 @@ pub enum InputMode {
     Scalar,
     /// No bytes and no register references. The declared level must be zero.
     Absent,
+}
+
+impl InputMode {
+    pub(super) fn has_columns(self) -> bool {
+        matches!(self, Self::Matrix | Self::Vector)
+    }
 }
 
 /// One gate taking two earlier registers and writing to its implicit destination.
@@ -51,12 +60,13 @@ struct Input<'a> {
 }
 
 impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
-    pub(super) fn width_at_level(&self, level: u8) -> Option<usize> {
+    /// Returns the encoded width of a level. Level zero is the base ring of this tower.
+    pub fn width_at_level(&self, level: u8) -> Option<usize> {
         if level == 0 { Some(self.width) } else { self.index.get(usize::from(level) - 1).map(|index| index.width) }
     }
 
-    /// Empty seeds are zeros. `defer` does not change the result.
-    pub(super) fn reduce(
+    /// See [`crate::ResidueTower::reduce`]. Elements have the width and the encoding of the base.
+    pub fn reduce(
         &mut self,
         plan: &Reduction<'_>,
         seeds: &[u8],
@@ -127,80 +137,85 @@ impl<B: SumBase<E = E>, E: Clone + PartialEq> Tower<B, E> {
             return self.reduce_linear(plan, &linear, seeds, [a, b], mask);
         }
 
-        let zero = self.base.zero();
-        let mut states = Vec::new();
-        states.try_reserve_exact(rows * degrees[0]).map_err(|_| TowerError::InvalidOperandWidth)?;
-        states.resize(rows * degrees[0], zero.clone());
-        if !seeds.is_empty() {
-            Self::decode(&self.base, self.width, seeds, &mut states)?;
+        // The states of all rows, both inputs, and one block of cells for each gate.
+        let most = rows.min(CHUNK);
+        let mut places = [0; MAX_REGISTERS + 1];
+        places[1] = rows * degrees[0];
+        let row_length = |register: usize| {
+            let length = cols * degrees[register];
+            if length < LONG_ROW { length } else { length + ROW_GAP }
+        };
+        for (i, input) in inputs.iter().enumerate() {
+            let matrix = input.mode == InputMode::Matrix;
+            places[i + 2] = places[i + 1] + if matrix { rows * row_length(i + 1) } else { input.bytes.len() / self.width };
+        }
+        for register in INPUT_REGISTERS..=last {
+            places[register + 1] = places[register] + most * degrees[register];
+        }
+        let mut cells = vec![self.base.zero(); places[last + 1]];
+        let mut canonical = self.base.decode_all(seeds, &mut cells[..seeds.len() / self.width]);
+        for (i, input) in inputs.iter().enumerate() {
+            let place = &mut cells[places[i + 1]..places[i + 2]];
+            if input.mode == InputMode::Matrix && row_length(i + 1) > LONG_ROW {
+                let mut lines = input.bytes.chunks_exact(cols * input.width).zip(place.chunks_exact_mut(row_length(i + 1)));
+                canonical &= lines.all(|(bytes, cells)| self.base.decode_all(bytes, &mut cells[..cols * degrees[i + 1]]));
+            } else {
+                canonical &= self.base.decode_all(input.bytes, place);
+            }
+        }
+        if !canonical {
+            return Err(TowerError::NonCanonicalElement);
         }
         // Rows are independent, so each gate runs over many of them.
-        let mut registers: [Vec<E>; MAX_REGISTERS] = core::array::from_fn(|_| Vec::new());
-        let count = rows.min(CHUNK);
-        for (register, elements) in registers.iter_mut().enumerate().take(last + 1).skip(1) {
-            let shared = register < INPUT_REGISTERS && !matches!(plan.modes[register - 1], InputMode::Matrix);
-            elements.resize(degrees[register] * if shared { 1 } else { count }, zero.clone());
-        }
-        self.decode_input(&inputs, InputMode::Scalar, 0..1, 1, &mut registers)?;
-        let mut kept = Vec::with_capacity(states.len());
         for start in (0..rows).step_by(CHUNK) {
             let count = CHUNK.min(rows - start);
-            registers[0].clear();
-            registers[0].extend_from_slice(&states[start * degrees[0]..(start + count) * degrees[0]]);
-            registers[0].resize(rows.min(CHUNK) * degrees[0], zero.clone());
             for step in 0..cols {
                 let col = if plan.reverse { cols - 1 - step } else { step };
-                self.decode_input(&inputs, InputMode::Vector, col..col + 1, 1, &mut registers)?;
-                self.decode_input(&inputs, InputMode::Matrix, start * cols + col..(start + count) * cols, cols, &mut registers)?;
                 if !mask.is_empty() && mask[col / 8] & (1 << (col % 8)) == 0 {
                     continue;
                 }
+                let operand = |register: usize| {
+                    let degree = degrees[register];
+                    let (first, stride) = match register {
+                        0 => (start * degree, degree),
+                        1 | 2 => match plan.modes[register - 1] {
+                            InputMode::Matrix => (start * row_length(register) + col * degree, row_length(register)),
+                            InputMode::Vector => (col * degree, 0),
+                            InputMode::Scalar | InputMode::Absent => (0, 0),
+                        },
+                        _ => (0, degree),
+                    };
+                    (places[register] + first, stride)
+                };
                 for (i, gate) in plan.gates.iter().enumerate() {
                     let dest = INPUT_REGISTERS + i;
-                    let mut out = core::mem::take(&mut registers[dest]);
-                    let [x, y] = [gate.lhs, gate.rhs].map(|register| {
+                    let (before, out) = cells.split_at_mut(places[dest]);
+                    let view = |register: u8| {
                         let register = usize::from(register);
-                        let shared = register > 0 && register < INPUT_REGISTERS && plan.modes[register - 1] != InputMode::Matrix;
-                        let (degree, level) = (degrees[register], levels[register]);
-                        Operand { elements: &registers[register], stride: if shared { 0 } else { degree }, degree, level }
-                    });
-                    self.apply_gate(gate.op, count, x, y, &mut out);
-                    registers[dest] = out;
+                        let (place, stride) = operand(register);
+                        Operand { elements: &before[place..], stride, degree: degrees[register], level: levels[register] }
+                    };
+                    let (x, y) = (view(gate.lhs), view(gate.rhs));
+                    self.apply_gate(gate.op, count, x, y, &mut out[..count * degrees[dest]]);
                 }
-                registers.swap(0, last);
+                let (states, results) = cells.split_at_mut(places[last]);
+                states[start * degrees[0]..(start + count) * degrees[0]].clone_from_slice(&results[..count * degrees[0]]);
             }
-            kept.extend_from_slice(&registers[0][..count * degrees[0]]);
         }
-        Ok(Self::encode(&self.base, &kept, rows * seed_width))
+        let mut out = Vec::with_capacity(rows * seed_width);
+        self.base.encode_all(&cells[..rows * degrees[0]], &mut out);
+        Ok(out)
     }
 
     pub(super) fn apply_gate(&mut self, op: FieldOp, count: usize, x: Operand<'_, E>, y: Operand<'_, E>, out: &mut [E]) {
         let Self { base, levels, scratch, .. } = self;
-        apply_gate(base, op, count, x, y, out, |level, short, wide, out| Self::mul(base, levels, level, short, wide, out, scratch));
-    }
-
-    fn decode_input(
-        &self,
-        inputs: &[Input<'_>; 2],
-        mode: InputMode,
-        elements: Range<usize>,
-        step: usize,
-        registers: &mut [Vec<E>],
-    ) -> Result<(), TowerError> {
-        for (input, register) in inputs.iter().zip(registers.iter_mut().skip(1)) {
-            if input.mode == mode {
-                for (element, out) in elements.clone().step_by(step).zip(register.chunks_exact_mut(input.width / self.width)) {
-                    let offset = element * input.width;
-                    Self::decode(&self.base, self.width, &input.bytes[offset..offset + input.width], out)?;
-                }
-            }
-        }
-        Ok(())
+        apply_cells(base, op, count, x, y, out, |level, short, wide, out| Self::mul(base, levels, level, short, wide, out, scratch));
     }
 }
 
+/// The values of one register in consecutive cells.
 #[derive(Clone, Copy)]
-pub(super) struct Operand<'a, E> {
+pub struct Operand<'a, E> {
     pub elements: &'a [E],
     /// Zero if all cells share one element.
     pub stride: usize,
@@ -214,7 +229,7 @@ impl<'a, E> Operand<'a, E> {
     }
 }
 
-fn apply_gate<B: Base>(
+fn apply_cells<B: Base>(
     base: &B,
     op: FieldOp,
     count: usize,
@@ -223,15 +238,23 @@ fn apply_gate<B: Base>(
     out: &mut [B::E],
     mut mul: impl FnMut(usize, &[B::E], &[B::E], &mut [B::E]),
 ) {
-    let cells = out.chunks_exact_mut(x.degree.max(y.degree)).take(count).enumerate();
     match op {
         FieldOp::Mul => {
             let (short, wide) = if x.degree <= y.degree { (x, y) } else { (y, x) };
+            let cells = out.chunks_exact_mut(wide.degree).take(count).enumerate();
             cells.for_each(|(i, out)| mul(short.level, short.cell(i), wide.cell(i), out));
+        }
+        FieldOp::Add | FieldOp::Sub if x.degree == y.degree && x.stride == x.degree && y.stride == y.degree => {
+            let pairs = out[..count * x.degree].iter_mut().zip(x.elements.iter().zip(y.elements));
+            if matches!(op, FieldOp::Sub) {
+                pairs.for_each(|(out, (x, y))| *out = base.sub(x, y));
+            } else {
+                pairs.for_each(|(out, (x, y))| *out = base.add(x, y));
+            }
         }
         FieldOp::Add | FieldOp::Sub => {
             let (zero, common) = (base.zero(), x.degree.min(y.degree));
-            for (i, out) in cells {
+            for (i, out) in out.chunks_exact_mut(x.degree.max(y.degree)).take(count).enumerate() {
                 let (x, y) = (x.cell(i), y.cell(i));
                 for (j, out) in out.iter_mut().enumerate() {
                     let (x, y) = if j < common { (&x[j], &y[j]) } else { (x.get(j).unwrap_or(&zero), y.get(j).unwrap_or(&zero)) };

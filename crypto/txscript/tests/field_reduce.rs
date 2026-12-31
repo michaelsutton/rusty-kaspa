@@ -179,7 +179,7 @@ fn charges_the_same_budget_for_every_mask() {
     let (result, used) = run(&all, true, u64::MAX);
     assert_eq!(result, Ok(()));
     // Definition, plan setup and bytes, five coefficients, three gate starts, cells and products, then one output byte.
-    let prepaid = 6_000 + 4_500 + 11 + 5 * 55 + 3 * (150 + 30 + 26);
+    let prepaid = 6_000 + 4_500 + 11 + 5 * 55 + 3 * (150 + 30 + 29);
     assert_eq!(used, prepaid + 1);
 
     // With too little budget, precharging must fail before decoding the noncanonical element.
@@ -251,3 +251,73 @@ fn long_plans_match_separate_reductions() {
         }
     }
 }
+
+/// The exact charge of each kind of modulus, plan and schedule. A change of any of them is a consensus change.
+#[test]
+fn prices_are_fixed() {
+    let modulus = |width: usize| [&[0xfb][..], &vec![0xff; width - 1]].concat();
+    let m31 = M31.to_le_bytes().to_vec();
+    let level = |p: &[u8], coefficients: &[u8]| {
+        let mut out = vec![];
+        for coefficient in coefficients {
+            out.push(*coefficient);
+            out.extend(vec![0; p.len() - 1]);
+        }
+        out
+    };
+    let tower = |p: &[u8], degree: u8| [&[degree][..], &level(p, &[5]), &vec![0; (usize::from(degree) - 1) * p.len()]].concat();
+    let sum = [[MUL, 1, 2], [ADD, 0, 3]];
+    let horner = [[MUL, 0, 1], [ADD, 3, 2]];
+    let square = [[MUL, 0, 0], [SUB, 3, 1]];
+    let mut actual = vec![];
+    let mut charge = |p: &[u8], levels: &[u8], degree: usize, gates: &[[u8; 3]], cols: u16, flags: u8| {
+        let a_mode = if gates == horner { A_SCALAR } else { 0 };
+        let level = u8::from(degree > 1) * if levels == qm31_levels() { 2 } else { 1 };
+        let plan = plan(1, cols, [level; 3], flags | a_mode, gates);
+        let cells = |count: u16| vec![0; usize::from(count) * degree * p.len()];
+        let (a, b) = (cells(if a_mode == 0 { cols } else { 1 }), cells(cols));
+        let mask = if flags & MASKED != 0 { vec![0; usize::from(cols).div_ceil(8)] } else { vec![] };
+        let inputs: [&[u8]; 5] = [&cells(1), &a, &b, &mask, &plan];
+        let define = ScriptBuilder::new().add_data(p).unwrap().add_data(levels).unwrap().add_op(OpFieldDefine).unwrap().drain();
+        let (result, used) = run(&script(Some((p, levels)), inputs).drain(), true, u64::MAX);
+        assert!(matches!(result, Ok(()) | Err(TxScriptError::EvalFalse)), "{result:?}");
+        actual.push(used - run(&define, true, u64::MAX).1 - (degree * p.len()) as u64);
+    };
+    let qm31 = qm31_levels();
+    for gates in [&sum, &horner, &square] {
+        for cols in [15, 16, 256, 257] {
+            charge(&m31, &[], 1, gates, cols, 0);
+            charge(&m31, &qm31, 4, gates, cols, 0);
+        }
+        for flags in [MASKED, REVERSE, MASKED | REVERSE] {
+            charge(&m31, &qm31, 4, gates, 257, flags);
+        }
+        // Widths that do and do not fill a backend, and towers with and without a quadratic first level.
+        for width in [1, 4, 7, 8, 15, 16, 32, 48, 64, 128, 256, 512] {
+            let p = modulus(width);
+            charge(&p, &[], 1, gates, 257, 0);
+            charge(&p, &tower(&p, 2), 2, gates, 17, 0);
+            charge(&p, &tower(&p, 3), 3, gates, 17, MASKED);
+        }
+    }
+    assert_eq!(actual, PRICES);
+}
+
+#[rustfmt::skip]
+const PRICES: [u64; 141] = [
+    11_267, 24_461, 8224, 14_664, 21_904, 95_304, 22_111, 95_790, 169_254, 95_790,
+    169_254, 38_107, 12_265, 22_727, 22_111, 10_033, 16_217, 38_464, 12_649, 23_444,
+    22_468, 10_417, 16_934, 65_230, 18_523, 37_580, 49_234, 16_291, 31_070, 88_674,
+    25_857, 53_498, 245_470, 61_261, 138_416, 229_474, 59_029, 131_906, 758_754, 181_533,
+    422_930, 2_808_034, 651_181, 1_541_810, 10_869_474, 2_489_037, 5_926_898,
+    10_931, 23_117, 9717, 24_338, 24_333, 128_429, 24_895, 131_726, 172_808, 171_818,
+    172_808, 32_955, 15_531, 25_290, 24_895, 14_291, 23_430, 35_424, 16_999, 31_274,
+    27_364, 15_759, 29_414, 63_758, 32_949, 62_885, 55_698, 31_709, 59_444, 102_882,
+    59_043, 117_776, 268_766, 145_023, 304_121, 260_706, 143_783, 300_680, 830_178, 433_551,
+    931_448, 2_984_418, 1_494_239, 3_252_824, 11_354_082, 5_540_223, 12_134_936,
+    11_267, 24_461, 11_714, 25_778, 118_994, 341_858, 119_441, 343_175, 343_175, 343_175,
+    343_175, 135_437, 17_399, 27_930, 119_441, 15_167, 24_582, 139_549, 18_759, 33_914,
+    123_553, 16_527, 30_566, 217_207, 40_743, 72_041, 201_211, 38_511, 68_693, 310_757,
+    70_565, 137_123, 663_133, 170_961, 349_835, 647_137, 168_729, 346_487, 1_789_049, 501_281,
+    1_055_231, 5_949_481, 1_711_281, 3_632_783, 21_776_777, 6_310_865, 13_428_143,
+];
