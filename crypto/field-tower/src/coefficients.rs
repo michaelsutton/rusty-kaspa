@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use ruint::Uint;
 
 pub(super) struct Residues<E> {
-    modulus: E,
+    pub(super) modulus: E,
     width: usize,
 }
 
@@ -54,13 +54,14 @@ impl Base for Residues<u64> {
     }
 
     fn add(&self, a: &u64, b: &u64) -> u64 {
-        // Compare before adding so the sum fits even for a 64-bit modulus.
-        let gap = self.modulus - *b;
-        if *a >= gap { *a - gap } else { *a + *b }
+        // a + b = a - gap + p. The sum itself may not fit for a 64-bit modulus.
+        self.sub(a, &(self.modulus - *b))
     }
 
     fn sub(&self, a: &u64, b: &u64) -> u64 {
-        if *a >= *b { *a - *b } else { self.modulus - (*b - *a) }
+        // Selecting the number to add takes the same time for all values, unlike two branches with the results.
+        let correction = if *a < *b { self.modulus } else { 0 };
+        a.wrapping_sub(*b).wrapping_add(correction)
     }
 
     fn mul(&self, a: &u64, b: &u64) -> u64 {
@@ -105,12 +106,14 @@ impl<const BITS: usize, const LIMBS: usize> Base for Residues<Uint<BITS, LIMBS>>
 
     fn add(&self, a: &Self::E, b: &Self::E) -> Self::E {
         let (sum, carry) = a.overflowing_add(*b);
-        if carry || sum >= self.modulus { sum.wrapping_sub(self.modulus) } else { sum }
+        let correction = if carry || sum >= self.modulus { self.modulus } else { Uint::ZERO };
+        sum.wrapping_sub(correction)
     }
 
     fn sub(&self, a: &Self::E, b: &Self::E) -> Self::E {
         let (diff, borrow) = a.overflowing_sub(*b);
-        if borrow { diff.wrapping_add(self.modulus) } else { diff }
+        let correction = if borrow { self.modulus } else { Uint::ZERO };
+        diff.wrapping_add(correction)
     }
 
     fn mul(&self, a: &Self::E, b: &Self::E) -> Self::E {
